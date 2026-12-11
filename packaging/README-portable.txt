@@ -16,7 +16,8 @@ First run
    The app never asks for, reads or stores your token.
 3. In the app, open Setup and click "Install engine" (installs Python + PyTorch into the
    data folder; several GB).
-4. In Setup, download a model variant (bf16 38 GB, fp8 21 GB, nf4 14 GB [NVIDIA/AMD only]).
+4. In Setup, download one model variant (bf16 38 GB, fp8 21 GB, nf4 14 GB [NVIDIA/AMD only]).
+   Each variant is complete on its own. With an 8-16 GB NVIDIA/AMD GPU, pick nf4.
 5. Write a prompt and press Generate.
 
 macOS

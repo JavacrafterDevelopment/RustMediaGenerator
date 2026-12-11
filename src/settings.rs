@@ -32,6 +32,9 @@ pub struct Settings {
     pub model_id: String,
     pub variant: String,
     pub device: String,
+    /// "auto" (move parts between RAM and GPU as needed), "gpu" (keep
+    /// everything on the GPU) or "low" (least VRAM).
+    pub gpu_memory: String,
     pub mode: Mode,
     pub prompt: String,
     pub magic: MagicMode,
@@ -63,9 +66,10 @@ impl Default for Settings {
             variant: if cfg!(target_os = "macos") {
                 "bf16".into()
             } else {
-                "fp8".into()
+                "nf4".into()
             },
             device: "auto".into(),
+            gpu_memory: "auto".into(),
             mode: Mode::Create,
             prompt: String::new(),
             magic: MagicMode::Local,

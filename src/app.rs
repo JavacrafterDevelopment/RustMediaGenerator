@@ -1,9 +1,11 @@
 //! The user interface.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Stroke,
@@ -12,7 +14,7 @@ use eframe::egui::{
 use serde_json::{Value, json};
 
 use crate::engine::{self, Worker, WorkerEvent};
-use crate::hf::{HfCli, Login};
+use crate::hf::{self, HfCli, Login, RepoState};
 use crate::models::{self, ModelSpec, Variant};
 use crate::paths::AppPaths;
 use crate::procs::{self, ProcEvent, Running};
@@ -27,7 +29,21 @@ const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 enum Bg {
     Hf(Option<HfCli>),
     Login(Login),
-    Cache(Result<Vec<String>, String>),
+    /// Download state of every allowlisted repo.
+    Cache(Result<Vec<(String, RepoState)>, String>),
+}
+
+/// Watches a repo's cache folder grow while `hf download` runs.
+struct DownloadWatch {
+    bytes: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    total: u64,
+}
+
+impl Drop for DownloadWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -41,6 +57,9 @@ struct Task {
     kind: TaskKind,
     running: Running,
     last_line: String,
+    /// The last lines of output, to explain a failure.
+    tail: VecDeque<String>,
+    cancelled: bool,
     started: Instant,
 }
 
@@ -92,8 +111,12 @@ pub struct App {
     hf_checked: bool,
     login: Login,
     cached: HashSet<String>,
+    /// Repos with an interrupted download, and how many files they lack.
+    incomplete: HashMap<String, usize>,
     cache_error: Option<String>,
     cache_checked: bool,
+    download_watch: Option<DownloadWatch>,
+    just_downloaded: Option<String>,
 
     proc_tx: Sender<ProcEvent>,
     proc_rx: Receiver<ProcEvent>,
@@ -165,8 +188,11 @@ impl App {
             hf_checked: false,
             login: Login::Unknown,
             cached: HashSet::new(),
+            incomplete: HashMap::new(),
             cache_error: None,
             cache_checked: false,
+            download_watch: None,
+            just_downloaded: None,
             proc_tx,
             proc_rx,
             task: None,
@@ -268,19 +294,15 @@ impl App {
         let tx = self.bg_tx.clone();
         let wake = self.wake();
         let custom = self.settings.hf_cli_path.clone();
-        let repos: Vec<&'static str> = models::MODELS
-            .iter()
-            .flat_map(|m| m.variants.iter().map(|v| v.repo))
-            .collect();
         self.hf_checked = false;
         std::thread::spawn(move || {
             let cli = HfCli::detect(Some(&custom));
             let _ = tx.send(Bg::Hf(cli.clone()));
             wake();
+            let _ = tx.send(Bg::Cache(check_downloads(cli.as_ref())));
+            wake();
             if let Some(cli) = cli {
                 let _ = tx.send(Bg::Login(cli.whoami()));
-                wake();
-                let _ = tx.send(Bg::Cache(cli.cached_repos(&repos)));
                 wake();
             }
         });
@@ -298,6 +320,39 @@ impl App {
         cmd.args(&args);
         self.log_line(format!("$ {}", procs::display_command(&cli.path, &args)));
         self.spawn_task(TaskKind::Download(repo.to_string()), cmd);
+        if !matches!(&self.task, Some(Task { kind: TaskKind::Download(r), .. }) if r == repo) {
+            return;
+        }
+        let total = models::MODELS
+            .iter()
+            .flat_map(|m| m.variants.iter())
+            .find(|v| v.repo == repo)
+            .map_or(0, |v| v.download_bytes);
+        let bytes = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        if let Some(hub) = hf::hub_cache_dir() {
+            self.log_line(format!(
+                "Saving to {} (your Hugging Face cache; resumes if interrupted).",
+                hf::repo_folder(&hub, repo).display()
+            ));
+            let (b, st, wake) = (bytes.clone(), stop.clone(), self.wake());
+            let folder = hf::repo_folder(&hub, repo);
+            std::thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    b.store(hf::folder_size(&folder), Ordering::Relaxed);
+                    wake();
+                    std::thread::sleep(Duration::from_millis(1000));
+                }
+            });
+        }
+        self.download_watch = Some(DownloadWatch { bytes, stop, total });
+    }
+
+    /// (bytes so far, expected total) of the running download.
+    fn download_progress(&self) -> Option<(u64, u64)> {
+        let w = self.download_watch.as_ref()?;
+        let done = w.bytes.load(Ordering::Relaxed);
+        (w.total > 0).then_some((done, w.total))
     }
 
     fn install_hf_cli(&mut self) {
@@ -368,6 +423,8 @@ impl App {
                     kind,
                     running,
                     last_line: String::new(),
+                    tail: VecDeque::new(),
+                    cancelled: false,
                     started: Instant::now(),
                 })
             }
@@ -379,7 +436,8 @@ impl App {
     }
 
     fn cancel_task(&mut self) {
-        if let Some(t) = &self.task {
+        if let Some(t) = self.task.as_mut() {
+            t.cancelled = true;
             t.running.kill();
             self.install_queue.clear();
             self.log_line("Cancelled.".into());
@@ -462,6 +520,7 @@ impl App {
             "model_name": m.name,
             "repo": self.variant().repo,
             "device": s.device,
+            "memory": s.gpu_memory,
             "prompt": s.prompt,
             "references": references,
             "width": s.width,
@@ -524,13 +583,77 @@ impl App {
                 return false;
             }
         }
-        if !self.model_cached() && self.cache_checked {
-            self.log_line(format!(
-                "Note: {} was not found in your Hugging Face cache. Download it in Setup if loading fails.",
-                self.variant().repo
+        if self.cache_checked && self.cache_error.is_none() && !self.model_cached() {
+            let v = self.variant();
+            let what = if self.incomplete.contains_key(v.repo) {
+                "is only partly downloaded"
+            } else {
+                "is not downloaded yet"
+            };
+            let others: Vec<&str> = self
+                .model()
+                .variants
+                .iter()
+                .filter(|o| o.supported_here() && self.cached.contains(o.repo))
+                .map(|o| o.label)
+                .collect();
+            let hint = if others.is_empty() {
+                "Download it in Setup (step 4).".to_string()
+            } else {
+                format!(
+                    "Download it in Setup (step 4), or pick a variant you have: {}.",
+                    others.join(", ")
+                )
+            };
+            self.set_error(format!(
+                "The {} variant ({}) {what}. {hint}",
+                v.label, v.repo
             ));
+            self.show_setup = true;
+            return false;
         }
         true
+    }
+
+    /// After the download states change: report a finished download, and
+    /// switch to a downloaded variant if the selected one is not downloaded.
+    fn after_cache_check(&mut self) {
+        let model = self.model();
+        if let Some(repo) = self.just_downloaded.take() {
+            if self.cached.contains(&repo) {
+                self.log_line(format!("{repo}: all files are in place."));
+            } else if let Some(n) = self.incomplete.get(&repo) {
+                self.set_error(format!(
+                    "The download of {repo} ended with {n} file(s) still missing. Click Resume download in Setup."
+                ));
+            }
+            if self.cached.contains(&repo)
+                && !self.model_cached()
+                && let Some(v) = model.variants.iter().find(|v| v.repo == repo)
+                && v.supported_here()
+            {
+                self.settings.variant = v.key.to_string();
+                self.changed();
+                self.log_line(format!(
+                    "Selected the {} variant you just downloaded.",
+                    v.label
+                ));
+            }
+        }
+        if !self.model_cached()
+            && let Some(v) = model
+                .variants
+                .iter()
+                .find(|v| v.supported_here() && self.cached.contains(v.repo))
+        {
+            self.log_line(format!(
+                "Selected the {} variant: it is downloaded and {} is not.",
+                v.label,
+                self.variant().label
+            ));
+            self.settings.variant = v.key.to_string();
+            self.changed();
+        }
     }
 
     fn generate(&mut self) {
@@ -621,8 +744,21 @@ impl App {
                     self.cache_checked = true;
                     match r {
                         Ok(list) => {
-                            self.cached = list.into_iter().collect();
+                            self.cached.clear();
+                            self.incomplete.clear();
+                            for (repo, state) in list {
+                                match state {
+                                    RepoState::Complete => {
+                                        self.cached.insert(repo);
+                                    }
+                                    RepoState::Incomplete(missing) => {
+                                        self.incomplete.insert(repo, missing.len());
+                                    }
+                                    RepoState::Missing => {}
+                                }
+                            }
                             self.cache_error = None;
+                            self.after_cache_check();
                         }
                         Err(e) => self.cache_error = Some(e),
                     }
@@ -635,6 +771,12 @@ impl App {
                 ProcEvent::Out(id, line) | ProcEvent::Err(id, line) => {
                     if let Some(t) = self.task.as_mut().filter(|t| t.running.id == id) {
                         t.last_line = line.clone();
+                        if !line.contains('%') {
+                            if t.tail.len() >= 30 {
+                                t.tail.pop_front();
+                            }
+                            t.tail.push_back(line.clone());
+                        }
                     }
                     // tqdm progress lines arrive many times a second; keep the log readable.
                     let is_progress = line.contains('%') && line.contains('|');
@@ -656,20 +798,27 @@ impl App {
                             ));
                         }
                         (TaskKind::Download(repo), true) => {
-                            self.log_line(format!("Downloaded {repo}."));
-                            self.cached.insert(repo.clone());
+                            self.download_watch = None;
+                            self.log_line(format!("Downloaded {repo}. Checking the files..."));
+                            self.just_downloaded = Some(repo.clone());
                             self.refresh_hf();
                         }
                         (TaskKind::Download(repo), false) => {
-                            let hint = if matches!(self.login, Login::LoggedIn(_)) {
-                                "Make sure you accepted the license on the model page with this account."
-                            } else {
-                                "This model is gated: accept its license on the model page, then run `hf auth login` in a terminal."
-                            };
+                            self.download_watch = None;
+                            if task.cancelled {
+                                self.log_line(format!(
+                                    "Download of {repo} stopped. Click Resume download to continue where it left off."
+                                ));
+                                self.refresh_hf();
+                                continue;
+                            }
+                            let output: Vec<&str> = task.tail.iter().map(String::as_str).collect();
+                            let hint = download_failure_hint(&output, &self.login);
                             self.set_error(format!(
                                 "Download of {repo} failed ({}). {hint}",
                                 exit_text(code)
                             ));
+                            self.refresh_hf();
                         }
                         (TaskKind::InstallHfCli, true) => {
                             self.log_line("Hugging Face CLI installed.".into());
@@ -1578,6 +1727,32 @@ impl App {
                         self.dirty_settings = true;
                     }
                 });
+                ui.horizontal(|ui| {
+                    ui.label("GPU memory");
+                    let mut mem = self.settings.gpu_memory.clone();
+                    let label = |m: &str| match m {
+                        "gpu" => "Keep all on GPU",
+                        "low" => "Lowest VRAM",
+                        _ => "Auto",
+                    };
+                    egui::ComboBox::from_id_salt("gpu_memory")
+                        .selected_text(label(&mem))
+                        .show_ui(ui, |ui| {
+                            for (m, tip) in [
+                                ("auto", "Moves the text encoder, image model and VAE between RAM and the GPU when they don't all fit, and streams layers that don't fit at all. Runs nf4 on 8 GB GPUs."),
+                                ("gpu", "Loads everything onto the GPU and keeps it there. Fastest, but needs enough VRAM for the whole model (about 12 GB for nf4, plus room to work)."),
+                                ("low", "Keeps one part on the GPU at a time and streams its layers. Slowest; for GPUs with little free memory."),
+                            ] {
+                                ui.selectable_value(&mut mem, m.to_string(), label(m)).on_hover_text(tip);
+                            }
+                        })
+                        .response
+                        .on_hover_text("How the model uses VRAM on NVIDIA/AMD GPUs. Changing it reloads the model.");
+                    if mem != self.settings.gpu_memory {
+                        self.settings.gpu_memory = mem;
+                        self.dirty_settings = true;
+                    }
+                });
                 if model.features.snapback
                     && ui
                         .checkbox(&mut self.settings.snapback, "Snapback (keep unedited pixels exact)")
@@ -1872,11 +2047,20 @@ impl App {
                     TaskKind::InstallHfCli => "Installing Hugging Face CLI".into(),
                 };
                 ui.label(RichText::new(what).strong());
-                ui.label(
-                    RichText::new(truncate(&task.last_line, 110))
-                        .color(p.muted)
-                        .monospace(),
-                );
+                if let Some((done, total)) = self.download_progress() {
+                    let frac = (done as f32 / total as f32).min(0.99);
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .text(format!("{} of ~{}", gb(done), gb(total)))
+                            .desired_width(220.0),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(truncate(&task.last_line, 110))
+                            .color(p.muted)
+                            .monospace(),
+                    );
+                }
             } else if let Some(err) = &self.error {
                 ui.label(RichText::new(format!("⚠ {}", truncate(err, 160))).color(p.bad));
                 if ui.small_button("✖").clicked() {
@@ -2085,14 +2269,25 @@ impl App {
 
         step_header(ui, p, 4, "Download the model", self.model_cached());
         ui.label(
-            RichText::new("Runs `hf download <repo>`. Files go to your Hugging Face cache, managed by the CLI, not the app.")
+            RichText::new("Runs `hf download <repo>`. Files go to your Hugging Face cache, managed by the CLI, not the app. Each variant is complete on its own (image model, text encoder, VAE and magic-prompt LoRA); you only need one.")
                 .small()
                 .color(p.muted),
         );
+        if cfg!(windows) {
+            ui.label(
+                RichText::new("Without Windows Developer Mode the cache stores plain files instead of symlinks. That works fine.")
+                    .small()
+                    .color(p.muted),
+            );
+        }
         for v in model.variants {
             ui.horizontal(|ui| {
                 let cached = self.cached.contains(v.repo);
-                ui.label(RichText::new(if cached { "✔" } else { "○" }).color(if cached { p.ok } else { p.muted }));
+                let partial = self.incomplete.get(v.repo).copied();
+                ui.label(
+                    RichText::new(if cached { "✔" } else if partial.is_some() { "◐" } else { "○" })
+                        .color(if cached { p.ok } else if partial.is_some() { p.warn } else { p.muted }),
+                );
                 let mut t = RichText::new(format!("{}  ·  {}", v.label, v.download));
                 if v.key == variant.key {
                     t = t.strong();
@@ -2108,9 +2303,24 @@ impl App {
                         self.cancel_task();
                     }
                 } else {
-                    let label = if cached { "Download again / resume" } else { "Download" };
-                    if ui.add_enabled(!busy && self.hf.is_some(), egui::Button::new(label)).clicked() {
+                    let label = if cached {
+                        "Check for updates"
+                    } else if partial.is_some() {
+                        "Resume download"
+                    } else {
+                        "Download"
+                    };
+                    let resp = ui.add_enabled(!busy && self.hf.is_some(), egui::Button::new(label));
+                    let resp = match partial {
+                        Some(n) => resp.on_hover_text(format!("{n} file(s) still missing")),
+                        None => resp,
+                    };
+                    if resp.clicked() {
                         self.start_download(v.repo);
+                    }
+                    if cached && v.key != variant.key && ui.small_button("Use").clicked() {
+                        self.settings.variant = v.key.to_string();
+                        self.changed();
                     }
                 }
             });
@@ -2122,6 +2332,7 @@ impl App {
                     .color(p.warn),
             );
         }
+        let progress = self.download_progress();
         if let Some(task) = &self.task {
             let elapsed = task.started.elapsed().as_secs_f32();
             let line = truncate(&task.last_line, 90);
@@ -2137,6 +2348,14 @@ impl App {
                         ui.label(format!("{elapsed:.0}s"));
                         ui.label(RichText::new(line).monospace());
                     });
+                    if let Some((done, total)) = progress {
+                        let frac = (done as f32 / total as f32).min(0.99);
+                        ui.add(egui::ProgressBar::new(frac).text(format!(
+                            "{} of ~{} in the cache folder",
+                            gb(done),
+                            gb(total)
+                        )));
+                    }
                     cancel = ui.button("Cancel").clicked();
                 });
             if cancel {
@@ -2144,6 +2363,71 @@ impl App {
             }
         }
     }
+}
+
+/// Which allowlisted repos are fully downloaded: read from the Hugging Face
+/// cache folder, or from the CLI's cache listing when the folder is unknown.
+fn check_downloads(cli: Option<&HfCli>) -> Result<Vec<(String, RepoState)>, String> {
+    let all: Vec<(&'static str, &'static [&'static str])> = models::MODELS
+        .iter()
+        .flat_map(|m| m.variants.iter().map(move |v| (v.repo, m.required_files)))
+        .collect();
+    if let Some(hub) = hf::hub_cache_dir() {
+        return Ok(all
+            .iter()
+            .map(|(repo, required)| (repo.to_string(), hf::repo_state(&hub, repo, required)))
+            .collect());
+    }
+    let Some(cli) = cli else {
+        return Err("the Hugging Face cache folder could not be located".into());
+    };
+    let repos: Vec<&str> = all.iter().map(|(r, _)| *r).collect();
+    let listed = cli.cached_repos(&repos)?;
+    Ok(all
+        .iter()
+        .map(|(repo, _)| {
+            let state = if listed.iter().any(|l| l == repo) {
+                RepoState::Complete
+            } else {
+                RepoState::Missing
+            };
+            (repo.to_string(), state)
+        })
+        .collect())
+}
+
+/// Explain a failed `hf download` from the end of its output.
+fn download_failure_hint(output: &[&str], login: &Login) -> &'static str {
+    let text = output.join("\n").to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| text.contains(w));
+    if has(&["no space left", "not enough space", "disk full", "errno 28"]) {
+        "The disk is full: free some space (the files stay where they are, so the download resumes)."
+    } else if has(&["gated", "403", "awaiting a review", "access to model"]) {
+        "This model is gated: open its page on Hugging Face, accept the license with the account you signed in with, then try again."
+    } else if has(&[
+        "401",
+        "invalid user token",
+        "not logged in",
+        "invalid credentials",
+    ]) || !matches!(login, Login::LoggedIn(_))
+    {
+        "Sign in first: run `hf auth login` in a terminal, after accepting the license on the model page."
+    } else if has(&[
+        "timed out",
+        "timeout",
+        "connection",
+        "network",
+        "resolve host",
+        "ssl",
+    ]) {
+        "The connection failed. Check your internet connection and click Resume download; it continues where it stopped."
+    } else {
+        "See the log for details. Click Resume download to try again; finished files are kept."
+    }
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
 }
 
 impl eframe::App for App {
@@ -2356,4 +2640,23 @@ fn random_seed() -> u64 {
             .as_nanos(),
     );
     h.finish() % (u32::MAX as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_hints() {
+        let ok = Login::LoggedIn("a".into());
+        assert!(
+            download_failure_hint(&["GatedRepoError: 403 Client Error"], &ok).contains("gated")
+        );
+        assert!(
+            download_failure_hint(&["OSError: [Errno 28] No space left on device"], &ok)
+                .contains("disk")
+        );
+        assert!(download_failure_hint(&["something"], &Login::LoggedOut).contains("hf auth login"));
+        assert!(download_failure_hint(&["ReadTimeout: timed out"], &ok).contains("connection"));
+    }
 }

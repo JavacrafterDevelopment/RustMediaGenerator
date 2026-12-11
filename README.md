@@ -38,6 +38,7 @@ Everything the model card and the [official inference code](https://github.com/i
 | Sampler preset `V4_6_TURBO_12` | Steps, mu, std and alpha under Advanced, with reset |
 | Seeds | Fixed or random; batches use consecutive seeds |
 | Device | auto (CUDA, then Apple Silicon MPS, then CPU), or pick one |
+| GPU memory | Auto (moves parts between RAM and GPU, streams layers that don't fit: nf4 runs on 8 GB GPUs), Keep all on GPU, or Lowest VRAM (Advanced) |
 | Hive safety screening | Optional keys under Advanced (session only), or the `HIVE_*` environment variables |
 
 Each image is saved as a PNG in `RustMediaGenerator-data/outputs/` with a `.json` next to it
@@ -57,7 +58,15 @@ text encoder, a VAE, fp8 / bitsandbytes nf4 loading and the magic-prompt LoRA. I
 - A small worker script ([`python/worker.py`](python/worker.py), embedded in the binary)
   keeps the model loaded between runs and talks to the UI over JSON lines.
 - The worker runs with `HF_HUB_OFFLINE=1`, so it only reads what your `hf download` already
-  put in the Hugging Face cache. It never downloads or signs in.
+  put in the Hugging Face cache. It never downloads or signs in. It loads from the repo's local
+  snapshot folder, which every variant has complete (image model, text encoder, tokenizer, VAE,
+  magic-prompt LoRA).
+- Weights are loaded without ever building a full-precision copy in RAM (the 9.3B model starts
+  on PyTorch's meta device and checkpoint tensors are assigned in place), so nf4 needs about
+  6 GB of RAM to load instead of ~40 GB.
+- On NVIDIA/AMD GPUs a small memory manager keeps as much on the GPU as fits: the text encoder,
+  the image model and the VAE take turns when they don't all fit, layers that still don't fit
+  are copied in for each pass, and large embedding tables run on the CPU.
 
 **Tradeoff.** The app itself is a single native binary that starts instantly, but the first
 run needs a one-time engine install of a few GB (PyTorch with CUDA is large). The
@@ -81,8 +90,13 @@ macOS: the app is ad-hoc signed but not notarized. Right-click → Open the firs
 
 ```bash
 cargo run            # debug
-cargo test           # unit tests (resolution rules, hf CLI parsing)
+cargo test           # unit tests (resolution rules, hf CLI parsing, download checks)
 cargo build --release
+
+# Worker tests: tiny stand-in models on the CPU, no GPU or network needed
+uv venv --python 3.12 && uv pip install --torch-backend cpu torch pytest \
+  "ideogram-4-6 @ https://github.com/ideogram-oss/ideogram4.6/archive/8d4685de27e2ba222dee8c757842c923f4cbb67d.zip"
+HF_HUB_OFFLINE=1 .venv/bin/python -m pytest python/tests
 ```
 
 Add a model by adding an entry to `MODELS` in `src/models.rs` and, if it needs different

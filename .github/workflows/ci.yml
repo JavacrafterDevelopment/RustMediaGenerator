@@ -34,3 +34,22 @@ jobs:
         run: cargo test --target ${{ matrix.target }}
       - name: Python worker compiles
         run: python -m py_compile python/worker.py
+
+  worker:
+    # The Python worker's loading and GPU memory manager, with tiny stand-in
+    # models on the CPU (no GPU, no model downloads).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install uv
+        run: python3 -m pip install --user uv
+      - name: Install CPU PyTorch and the model code
+        run: |
+          uv venv --python 3.12
+          # Same pinned package as python_requirements in src/models.rs.
+          uv pip install --torch-backend cpu torch pytest \
+            "ideogram-4-6 @ https://github.com/ideogram-oss/ideogram4.6/archive/8d4685de27e2ba222dee8c757842c923f4cbb67d.zip"
+      - name: Worker tests
+        env:
+          HF_HUB_OFFLINE: "1"
+        run: .venv/bin/python -m pytest -q python/tests
