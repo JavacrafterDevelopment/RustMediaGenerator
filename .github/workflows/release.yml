@@ -1,30 +1,87 @@
 name: Release
 
-# Push a tag like v0.0.1 (or run this workflow by hand with a tag) to build the
-# portable macOS Apple Silicon and Windows apps and publish them as a release.
-# Pull requests run the same build and packaging, and
-# upload the zips as workflow artifacts, without publishing anything.
+# Builds the portable macOS Apple Silicon and Windows apps:
+# - Pushing to main with a Cargo.toml version whose v<version> tag does not yet
+#   exist builds and publishes that release automatically.
+# - Pushing a v* tag or running workflow_dispatch builds and publishes that tag
+#   (defaulting to v<Cargo.toml version> if workflow_dispatch tag is blank).
+# - Pull requests run the same build and packaging for v<Cargo.toml version> and
+#   upload the zips as workflow artifacts without publishing.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create or update (e.g. v0.0.1)"
-        required: true
-        default: "v0.0.1"
+        description: "Release tag to create or update (leave empty for v<Cargo.toml version>)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # The uv build bundled next to the app; it sets up the private Python runtime.
   UV_VERSION: "0.11.32"
-  TAG: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'dev' }}
 
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      should_build: ${{ steps.meta.outputs.should_build }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          CARGO_TAG="v${VERSION}"
+          SHOULD_BUILD="false"
+          SHOULD_PUBLISH="false"
+
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-$CARGO_TAG}"
+            SHOULD_BUILD="true"
+            SHOULD_PUBLISH="true"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            TAG="$GITHUB_REF_NAME"
+            SHOULD_BUILD="true"
+            SHOULD_PUBLISH="true"
+          elif [ "$GITHUB_EVENT_NAME" = "push" ] && [ "$GITHUB_REF" = "refs/heads/main" ]; then
+            TAG="$CARGO_TAG"
+            EXISTING="$(git ls-remote --tags origin "refs/tags/${TAG}")"
+            if [ -z "$EXISTING" ]; then
+              SHOULD_BUILD="true"
+              SHOULD_PUBLISH="true"
+            else
+              echo "Tag ${TAG} already exists; skipping release build."
+            fi
+          else
+            TAG="$CARGO_TAG"
+            SHOULD_BUILD="true"
+            SHOULD_PUBLISH="false"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_build=${SHOULD_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "should_publish=${SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release metadata: tag=${TAG} build=${SHOULD_BUILD} publish=${SHOULD_PUBLISH}"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     strategy:
       fail-fast: false
       matrix:
@@ -106,8 +163,10 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_publish == 'true'
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5

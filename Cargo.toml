@@ -1,6 +1,6 @@
 [package]
 name = "rust-media-generator"
-version = "0.0.3"
+version = "0.0.4"
 edition = "2024"
 description = "Portable desktop app for generating and editing images with local AI models"
 publish = false
@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0"
-chrono = "0.4"
 eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
 egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

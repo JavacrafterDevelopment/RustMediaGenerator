@@ -88,8 +88,14 @@ def _component_files(root: str, index_name: str) -> list[str]:
   """Files of a weights component, from its index (sharded) or the single file."""
   index = os.path.join(root, index_name)
   if os.path.isfile(index):
-    with open(index, encoding="utf-8") as f:
-      shards = sorted(set(json.load(f)["weight_map"].values()))
+    try:
+      with open(index, encoding="utf-8") as f:
+        weight_map = json.load(f).get("weight_map")
+      if not isinstance(weight_map, dict) or not weight_map:
+        return [f"{index_name} (invalid)"]
+      shards = sorted(set(weight_map.values()))
+    except (OSError, ValueError):
+      return [f"{index_name} (unreadable)"]
     folder = os.path.dirname(index_name)
     return [index_name] + [f"{folder}/{s}" if folder else s for s in shards]
   return [index_name.removesuffix(".index.json")]
@@ -145,21 +151,26 @@ def _load_bnb4bit(model, state_dict: dict, device, dtype) -> None:
     if ".quant_state." in key or key.endswith(_BNB_SIBLING_SUFFIXES):
       owner = key.split(".weight.", 1)[0] + ".weight"
       by_prefix.setdefault(owner, {})[key] = value
-  for full_name, tensor in list(state_dict.items()):
+  for full_name in list(state_dict):
     if ".quant_state." in full_name or full_name.endswith(_BNB_SIBLING_SUFFIXES):
       continue
     parent_path, _, param_name = full_name.rpartition(".")
     parent = model.get_submodule(parent_path) if parent_path else model
     if not isinstance(parent._parameters.get(param_name), bnb.nn.Params4bit):
       continue
-    stats = {k: v for k, v in by_prefix.get(full_name, {}).items() if k.startswith(full_name + ".")}
+    tensor = state_dict.pop(full_name)
+    stats = {k: v for k, v in by_prefix.pop(full_name, {}).items() if k.startswith(full_name + ".")}
+    for k in stats:
+      state_dict.pop(k, None)
     consumed.add(full_name)
     consumed.update(stats)
     parent._parameters[param_name] = bnb.nn.Params4bit.from_prequantized(
-      data=tensor, quantized_stats=stats, requires_grad=False, device=device
+      data=tensor, quantized_stats=stats, requires_grad=False, device=device, module=parent
     )
+  by_prefix.clear()
   remaining = {}
-  for key, value in state_dict.items():
+  for key in list(state_dict):
+    value = state_dict.pop(key)
     if key in consumed:
       continue
     remaining[key] = value.to(device=device, dtype=dtype) if value.is_floating_point() else value.to(device)
@@ -171,12 +182,15 @@ def _load_bnb4bit(model, state_dict: dict, device, dtype) -> None:
     raise RuntimeError(f"unexpected keys after quantized load: {unexpected[:10]}")
 
 
-def load_transformer(root: str, config, device, dtype, transformer_config=None):
+def load_transformer(root: str, config, device, dtype, transformer_config=None, *, allow_cpu_bnb: bool = False):
   """Build the transformer without ever holding a full-precision copy in RAM.
 
   The upstream loader builds the 9.3B model in float32 on the CPU (~37 GB)
   before swapping in the quantized layers; here parameters start on the meta
   device and the checkpoint tensors are assigned in place.
+
+  ``allow_cpu_bnb`` lets 4-bit weights stage in CPU RAM when a GPU memory
+  manager will move their blocks onto CUDA before running them.
   """
   import torch
   from accelerate import init_empty_weights
@@ -190,7 +204,7 @@ def load_transformer(root: str, config, device, dtype, transformer_config=None):
     model = Ideogram4_6Transformer(transformer_config or Ideogram4_6Config())
   inv_freq = model.rotary_emb.inv_freq.detach().clone()
   if Q.is_bnb4bit_state_dict(state_dict):
-    if device.type != "cuda" and not _ALLOW_CPU_BNB:
+    if device.type != "cuda" and not (allow_cpu_bnb or _ALLOW_CPU_BNB):
       raise RuntimeError("The nf4 weights need an NVIDIA (CUDA) or AMD (ROCm) GPU.")
     with torch.device("meta"):
       Q.swap_linears_to_bnb4bit(model, state_dict, compute_dtype=dtype)
@@ -249,8 +263,24 @@ def load_text_encoder(root: str, config, device, dtype):
 # --------------------------------------------------------------------------- #
 
 
+def _quant_state_tensors(tensor) -> list:
+  qs = getattr(tensor, "quant_state", None)
+  if qs is None:
+    return []
+  out = [t for t in (qs.absmax, qs.code, qs.offset) if t is not None]
+  state2 = getattr(qs, "state2", None)
+  if state2 is not None:
+    out.extend(t for t in (state2.absmax, state2.code) if t is not None)
+  return out
+
+
 def _tensors_bytes(tensors) -> int:
-  return sum(t.numel() * t.element_size() for t in tensors)
+  total = 0
+  for t in tensors:
+    total += t.numel() * t.element_size()
+    for q in _quant_state_tensors(t):
+      total += q.numel() * q.element_size()
+  return total
 
 
 def _move(value, device):
@@ -299,16 +329,32 @@ class Unit:
     return bool(ts) and ts[0].device.type == device_type
 
   def move(self, device) -> None:
+    import torch
+
+    target = torch.device(device)
+    ts = self.tensors()
+    if ts and all(
+      t.device.type == target.type
+      and (target.index is None or t.device.index == target.index)
+      and all(
+        q.device.type == target.type and (target.index is None or q.device.index == target.index)
+        for q in _quant_state_tensors(t)
+      )
+      for t in ts
+    ):
+      return
     if self.kind != "direct":
-      self.module.to(device)
+      self.module.to(target)
       return
     m = self.module
     for name, p in m._parameters.items():
       if p is not None:
-        p.data = p.data.to(device)
+        if getattr(p, "quant_state", None) is not None:
+          p.quant_state.to(target)
+        p.data = p.data.to(target)
     for name, b in m._buffers.items():
       if b is not None:
-        m._buffers[name] = b.to(device)
+        m._buffers[name] = b.to(target)
 
 
 class Component:
@@ -338,7 +384,10 @@ class Component:
     ios: list = list(self.extra_io)
 
     def find(m) -> None:
-      for child in m.children():
+      # Put language layers ahead of vision blocks so language generation
+      # keeps its hot decoder layers resident on the GPU when VRAM is tight.
+      children = sorted(m.named_children(), key=lambda item: item[0] == "visual")
+      for _name, child in children:
         if self.find_blocks and isinstance(child, nn.ModuleList) and len(child) >= 4:
           blocks.extend(child)
         elif isinstance(child, nn.Embedding) and child.weight.numel() * child.weight.element_size() >= _IO_MIN_BYTES:
@@ -439,6 +488,10 @@ class Component:
       if u.kind in ("rest", "direct"):
         u.mode = "resident"
         left -= u.nbytes()
+    blocks = [u for u in self.units if u.kind == "block"]
+    # When not every block fits, keep room for the largest streamed block.
+    if blocks and sum(u.nbytes() for u in blocks) > left:
+      left -= max(u.nbytes() for u in blocks)
     streamed = cpu = 0
     for kind in ("block", "io"):
       for u in self.units:
@@ -505,9 +558,12 @@ class MemoryManager:
     return next(c for c in self.components if c.name == name)
 
   def hint(self, width: int | None, height: int | None, ref_tokens: int = 0, magic_refs: bool = False) -> None:
-    self.size = (width or 1024, height or 1024)
-    self.ref_tokens = ref_tokens
-    self.magic_refs = magic_refs
+    new_size = (width or 1024, height or 1024)
+    if new_size != self.size or ref_tokens != self.ref_tokens or magic_refs != self.magic_refs:
+      self.size = new_size
+      self.ref_tokens = ref_tokens
+      self.magic_refs = magic_refs
+      self.active = None
 
   def reserve(self, name: str) -> int:
     """Room to leave for activations while a component runs."""
@@ -634,6 +690,7 @@ class Ideogram46:
   # ---- model -------------------------------------------------------------- #
 
   def unload(self) -> None:
+    was_loaded = self.pipe is not None
     if self.memory is not None:
       self.memory.close()
     self.memory = None
@@ -646,10 +703,12 @@ class Ideogram46:
 
       if torch.cuda.is_available():
         torch.cuda.empty_cache()
-      if torch.backends.mps.is_available():
+      if getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     except Exception:
       pass
+    if was_loaded:
+      emit("unloaded")
 
   def load(self, repo: str, device: str, memory: str = "auto"):
     import torch
@@ -662,10 +721,20 @@ class Ideogram46:
     if self.pipe is not None and self.pipe_key == key:
       return self.pipe
     self.unload()
-    if repo.endswith("-nf4") and device != "cuda":
+    dev = torch.device(device)
+    if dev.type == "cuda" and not torch.cuda.is_available():
       raise RuntimeError(
-        "The nf4 weights need an NVIDIA (CUDA) or AMD (ROCm) GPU. "
-        "Pick the bf16 or fp8 variant on this machine."
+        "PyTorch does not see a CUDA or ROCm GPU on this machine "
+        f"(installed torch {torch.__version__}). Check your GPU drivers and try "
+        "Reinstall engine in Setup, or pick Device: cpu with bf16/fp8."
+      )
+    if dev.type == "mps" and not (getattr(torch.backends, "mps", None) and torch.backends.mps.is_available()):
+      raise RuntimeError("Apple Silicon GPU (MPS) is not available on this machine.")
+    if repo.endswith("-nf4") and dev.type != "cuda":
+      raise RuntimeError(
+        "The nf4 weights need an NVIDIA (CUDA) or AMD (ROCm) GPU "
+        f"(PyTorch {torch.__version__} did not find one). Pick the bf16 or fp8 variant, "
+        "or if you have an NVIDIA/AMD GPU, update your drivers and reinstall the engine in Setup."
       )
     config = Ideogram4_6PipelineConfig()
     root = local_snapshot(repo)
@@ -676,7 +745,6 @@ class Ideogram46:
         f"{missing[0]}. Click Download again in Setup; it resumes where it stopped."
       )
     config.weights_repo = root
-    dev = torch.device(device)
     if dev.type == "cuda" and dev.index is None:
       dev = torch.device("cuda", torch.cuda.current_device())
     dtype = torch.bfloat16
@@ -687,20 +755,40 @@ class Ideogram46:
     def fits(path: str) -> bool:
       if not managed:
         return True
+      if memory == "low":
+        return False
       gc.collect()
       torch.cuda.empty_cache()
       free = torch.cuda.mem_get_info(dev)[0]
-      return folder_bytes(os.path.join(root, path)) + 768 * MIB < free
+      return folder_bytes(os.path.join(root, path)) + GIB < free
 
+    def load_component(path: str, loader):
+      target = dev if fits(path) else torch.device("cpu")
+      try:
+        return loader(target)
+      except torch.cuda.OutOfMemoryError:
+        if not managed or target.type != "cuda":
+          raise
+        gc.collect()
+        torch.cuda.empty_cache()
+        return loader(torch.device("cpu"))
+
+    tokenizer = text_encoder = transformer = autoencoder = None
     try:
-      te_dev = dev if fits(config.text_encoder_subfolder) else torch.device("cpu")
       status("Loading the text encoder...")
-      tokenizer, text_encoder = load_text_encoder(root, config, te_dev, dtype)
-      tr_dev = dev if fits(os.path.dirname(config.conditional_index_filename)) else torch.device("cpu")
+      tokenizer, text_encoder = load_component(
+        config.text_encoder_subfolder,
+        lambda d: load_text_encoder(root, config, d, dtype),
+      )
       status("Loading the image transformer...")
-      transformer = load_transformer(root, config, tr_dev, dtype, _TRANSFORMER_CONFIG)
-      ae_dev = dev if fits(os.path.dirname(config.autoencoder_filename)) else torch.device("cpu")
-      autoencoder = _load_autoencoder(os.path.join(root, config.autoencoder_filename), ae_dev, dtype)
+      transformer = load_component(
+        os.path.dirname(config.conditional_index_filename),
+        lambda d: load_transformer(root, config, d, dtype, _TRANSFORMER_CONFIG, allow_cpu_bnb=managed),
+      )
+      autoencoder = load_component(
+        os.path.dirname(config.autoencoder_filename),
+        lambda d: _load_autoencoder(os.path.join(root, config.autoencoder_filename), d, dtype),
+      )
       pipe = Ideogram4_6Pipeline(
         conditional_transformer=transformer,
         text_encoder=text_encoder,
@@ -711,12 +799,14 @@ class Ideogram46:
         dtype=dtype,
       )
     except torch.cuda.OutOfMemoryError as error:
+      tokenizer = text_encoder = transformer = autoencoder = None
       self.unload()
       raise RuntimeError(
         "Out of GPU memory while loading. Set GPU memory to 'Lowest VRAM' in Advanced, "
         "or close other programs that use the GPU."
       ) from error
     except Exception:
+      tokenizer = text_encoder = transformer = autoencoder = None
       self.unload()
       raise
 
@@ -757,10 +847,54 @@ class Ideogram46:
 
   # ---- magic prompt ------------------------------------------------------- #
 
-  def _attach_local_magic(self, pipe):
+  @staticmethod
+  def _manage_hooked_lora(text_encoder, hooked_lora, lora_dir: str) -> None:
+    """Move HookedLora's weights onto each target module as non-persistent buffers
+    so MemoryManager tracks, streams, and evicts them with their blocks."""
+    import torch.nn.functional as F
+    from ideogram4.lora_magic_prompt import ADAPTER_KEY_PREFIX, ADAPTER_WEIGHTS_FILENAME
+    from safetensors.torch import load_file
+
+    for handle in hooked_lora.handles:
+      handle.remove()
+    hooked_lora.handles.clear()
+
+    pairs: dict[str, dict] = {}
+    weights = load_file(os.path.join(lora_dir, ADAPTER_WEIGHTS_FILENAME))
+    for key, tensor in weights.items():
+      if not key.startswith(ADAPTER_KEY_PREFIX):
+        continue
+      path, part, _ = key[len(ADAPTER_KEY_PREFIX):].rsplit(".", 2)
+      pairs.setdefault(path, {})[part] = tensor
+
+    def hook(module, args, output):
+      if not hooked_lora.enabled:
+        return None
+      lora_a = module._rmg_lora_a
+      lora_b = module._rmg_lora_b
+      delta = F.linear(F.linear(args[0].to(lora_a.dtype), lora_a), lora_b) * hooked_lora.scale
+      return (output.to(lora_a.dtype) + delta).to(output.dtype)
+
+    for path, pair in pairs.items():
+      module = text_encoder.get_submodule(path)
+      dev = module.weight.device
+      module.register_buffer("_rmg_lora_a", pair["lora_A"].to(device=dev), persistent=False)
+      module.register_buffer("_rmg_lora_b", pair["lora_B"].to(device=dev), persistent=False)
+      hooked_lora.handles.append(module.register_forward_hook(hook))
+
+  @staticmethod
+  def _cast_peft_lora(text_encoder, dtype) -> None:
     import torch
+
+    # PEFT upcasts the bf16 adapter to float32; bf16 halves its 3.4 GB.
+    for name, module in text_encoder.named_modules():
+      if ".lora_" in f".{name}":
+        for p in module.parameters(recurse=False):
+          if p.dtype == torch.float32:
+            p.data = p.data.to(dtype)
+
+  def _attach_local_magic(self, pipe):
     from ideogram4 import Qwen3VlLoraMagicPrompt
-    from ideogram4.quantized_loading import Fp8Linear
 
     lora_dir = os.path.join(self.root, "magic_prompt_lora")
     for name in ("adapter_config.json", "adapter_model.safetensors", "lm_head.safetensors", "system_prompts.json"):
@@ -771,25 +905,25 @@ class Ideogram46:
         )
     mm = self.memory
     if mm is None:
-      return Qwen3VlLoraMagicPrompt(pipe.text_encoder, lora_dir)
+      magic = Qwen3VlLoraMagicPrompt(pipe.text_encoder, lora_dir)
+      if getattr(magic, "_hooked_lora", None) is None:
+        self._cast_peft_lora(pipe.text_encoder, pipe.dtype)
+      return magic
     text = mm.get("text")
-    fp8 = any(isinstance(m, Fp8Linear) for m in pipe.text_encoder.modules())
-    if fp8:
-      # The FP8 adapter is applied through hooks that keep their weights on the
-      # encoder's device: build it with the encoder on the GPU.
-      mm.ensure(text)
+    # Build in RAM with MemoryManager's hooks temporarily removed: HookedLora
+    # (used for FP8 encoders) rejects modules that already have forward hooks,
+    # and building on CPU keeps the adapter and LM head from overflowing a small GPU.
+    mm.evict_all()
+    text.remove_hooks()
+    try:
       magic = Qwen3VlLoraMagicPrompt(pipe.text_encoder, lora_dir)
-    else:
-      # Build in RAM: the adapter and the LM head then go wherever the memory
-      # manager puts them, instead of all at once onto a small GPU.
-      mm.evict_all()
-      magic = Qwen3VlLoraMagicPrompt(pipe.text_encoder, lora_dir)
-      # PEFT upcasts the bf16 adapter to float32; bf16 halves its 3.4 GB.
-      for name, module in pipe.text_encoder.named_modules():
-        if ".lora_" in f".{name}":
-          for p in module.parameters(recurse=False):
-            if p.dtype == torch.float32:
-              p.data = p.data.to(pipe.dtype)
+      if getattr(magic, "_hooked_lora", None) is not None:
+        self._manage_hooked_lora(pipe.text_encoder, magic._hooked_lora, lora_dir)
+      else:
+        self._cast_peft_lora(pipe.text_encoder, pipe.dtype)
+    except Exception:
+      mm.invalidate()
+      raise
     generator = magic.model
     base = getattr(getattr(generator, "base_model", None), "model", generator)
     lm_head = getattr(base, "lm_head", None)
@@ -799,7 +933,7 @@ class Ideogram46:
     mm.invalidate()
     return magic
 
-  def magic(self, req: dict, seed: int):
+  def magic(self, req: dict, seed: int, *, has_references: bool = False):
     from ideogram4 import (
       MAGIC_PROMPTS,
       Qwen3VlLoraServerMagicPrompt,
@@ -815,6 +949,7 @@ class Ideogram46:
         self.local_magic = self._attach_local_magic(pipe)
       self.local_magic.seed = seed
       if self.memory is not None:
+        self.memory.hint(req.get("width"), req.get("height"), magic_refs=has_references)
         self.memory.ensure(self.memory.get("text"))
       return self.local_magic, "qwen3-vl-lora (local)"
     if mode == "server":
@@ -845,9 +980,7 @@ class Ideogram46:
   def expand(self, req: dict, references, seed: int) -> str:
     from ideogram4 import aspect_ratio_from_size
 
-    if self.memory is not None:
-      self.memory.hint(req.get("width"), req.get("height"), magic_refs=bool(references))
-    magic, label = self.magic(req, seed)
+    magic, label = self.magic(req, seed, has_references=bool(references))
     if magic is None:
       return req["prompt"]
     width, height = req.get("width"), req.get("height")
@@ -1065,7 +1198,19 @@ def main() -> None:
       emit("done", job=job)
     except Exception as error:
       traceback.print_exc()
+      is_oom = error.__class__.__name__ == "OutOfMemoryError" or "out of memory" in str(error).lower()
+      for a in adapters.values():
+        mm = getattr(a, "memory", None)
+        if mm is not None:
+          try:
+            if is_oom:
+              mm.evict_all()
+            else:
+              mm.invalidate()
+          except Exception:
+            pass
       emit("error", job=job, message=friendly_error(error))
+      gc.collect()
       try:
         import torch
 

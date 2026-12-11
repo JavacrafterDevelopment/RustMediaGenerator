@@ -134,7 +134,13 @@ impl Worker {
             let wake2 = wake.clone();
             let tx2 = tx.clone();
             spawn_line_reader(stderr, move |line| {
-                let _ = tx2.send(WorkerEvent::Log(crate::procs::strip_ansi(&line)));
+                let clean = crate::procs::strip_ansi(&line);
+                // tqdm emits many '\r'-delimited updates on one line; keep only the final state.
+                let final_segment = clean
+                    .rsplit('\r')
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or(&clean);
+                let _ = tx2.send(WorkerEvent::Log(final_segment.to_string()));
                 wake2();
             });
         }
@@ -164,5 +170,6 @@ impl Drop for Worker {
         let _ = self.send(&serde_json::json!({"cmd": "quit"}));
         std::thread::sleep(std::time::Duration::from_millis(100));
         let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
