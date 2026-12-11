@@ -29,6 +29,12 @@ import traceback
 from datetime import datetime
 from pathlib import Path
 
+# transformers 5 swaps some layers (SiLU, RMSNorm, rotary...) for kernels it
+# downloads from the Hub repos under kernels-community whenever a model is
+# loaded on a GPU. The worker is offline, so that download fails and the load
+# fails with it. The built-in torch layers give the same results.
+os.environ["USE_HUB_KERNELS"] = "0"
+
 PROTOCOL = sys.stdout
 sys.stdout = sys.stderr  # keep library prints off the protocol stream
 
@@ -230,7 +236,9 @@ def load_text_encoder(root: str, config, device, dtype):
   else:
     # bitsandbytes 4-bit or plain bf16: transformers loads shard by shard,
     # straight onto the device.
-    model = AutoModel.from_pretrained(root, subfolder=sub, dtype=dtype, device_map={"": str(device)})
+    model = AutoModel.from_pretrained(
+      root, subfolder=sub, dtype=dtype, device_map={"": str(device)}, use_kernels=False
+    )
   _no_meta(model, "text encoder")
   model.requires_grad_(False)
   return tokenizer, model.eval()

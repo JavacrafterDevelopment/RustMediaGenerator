@@ -1,6 +1,6 @@
 [package]
 name = "rust-media-generator"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "Portable desktop app for generating and editing images with local AI models"
 publish = false

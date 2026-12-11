@@ -220,6 +220,23 @@ def test_tokenizer_by_repo_id_fails_offline_but_local_folder_works(adapter):
   assert AutoTokenizer.from_pretrained(W.local_snapshot(REPO), subfolder="tokenizer")
 
 
+def test_no_hub_kernels_offline(adapter, monkeypatch):
+  """The v0.0.2 bug: on a GPU, transformers swapped SiLU for a kernel from the
+  kernels-community/activation repo while loading, which fails offline."""
+  import transformers.modeling_utils as MU
+  from transformers.integrations.hub_kernels import _kernels_enabled
+
+  assert os.environ["USE_HUB_KERNELS"] == "0" and not _kernels_enabled()
+
+  def kernelize(*args, **kwargs):
+    raise AssertionError("tried to load Hub kernels")
+
+  monkeypatch.setattr(MU, "kernelize", kernelize)
+  monkeypatch.setenv("USE_HUB_KERNELS", "1")  # loading passes use_kernels=False too
+  _, model = W.load_text_encoder(W.local_snapshot(REPO), CFG, CPU, BF16)
+  assert not model.use_kernels
+
+
 def test_generate_end_to_end(adapter, tmp_path, quiet):
   req = {"repo": REPO, "device": "cpu", "prompt": "a cat in a hat", "width": 256, "height": 256,
          "count": 1, "seed": 3, "sampler": {"steps": 2}, "output_dir": str(tmp_path), "magic": {"mode": "off"}}
