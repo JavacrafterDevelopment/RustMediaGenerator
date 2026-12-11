@@ -1,0 +1,405 @@
+"""Tests for the worker's loading and GPU memory manager, on the CPU with tiny models.
+
+No GPU and no network: a tiny stand-in for an Ideogram 4.6 repo is written into
+a temporary Hugging Face cache. The memory manager is tested with a fake GPU
+that only records where each part would be.
+
+  uv venv && uv pip install --torch-backend cpu torch pytest "ideogram-4-6 @ <url>"
+  HF_HUB_OFFLINE=1 python -m pytest python/tests
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+from safetensors.torch import save_file
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import worker as W  # noqa: E402
+
+from ideogram4 import pipeline_ideogram4_6 as P  # noqa: E402
+from ideogram4 import quantized_loading as Q  # noqa: E402
+from ideogram4.autoencoder import AutoEncoder, AutoEncoderParams  # noqa: E402
+from ideogram4.modeling_ideogram4_6 import Ideogram4_6Config, Ideogram4_6Transformer  # noqa: E402
+
+TINY = Ideogram4_6Config(
+  emb_dim=64, num_layers=4, num_heads=2, intermediate_size=128, adanln_dim=16,
+  llm_features_dim=32 * 13, mrope_section=(8, 4, 4),
+)
+CFG = P.Ideogram4_6PipelineConfig()
+BF16 = torch.bfloat16
+CPU = torch.device("cpu")
+REPO = "test/ideogram-tiny"
+
+
+@pytest.fixture(autouse=True)
+def quiet(monkeypatch):
+  events = []
+  monkeypatch.setattr(W, "emit", lambda event, **f: events.append((event, f)))
+  return events
+
+
+def transformer_inputs():
+  g = torch.Generator().manual_seed(1)
+  n = 20
+  return dict(
+    llm_features=torch.randn(1, n, 32 * 13, generator=g), x=torch.randn(1, n, 128, generator=g),
+    ref_latents=torch.zeros(1, n, 512), t=torch.tensor([0.5]),
+    position_ids=torch.randint(0, 50, (1, n, 3), generator=g),
+    segment_ids=torch.zeros(1, n, dtype=torch.long), indicator=torch.tensor([[3] * 8 + [2] * 12]),
+  )
+
+
+def run(model):
+  with torch.no_grad():
+    return model(**transformer_inputs())
+
+
+def save_transformer(sd, root):
+  path = os.path.join(root, CFG.conditional_index_filename.removesuffix(".index.json"))
+  os.makedirs(os.path.dirname(path), exist_ok=True)
+  save_file({k: v.contiguous() for k, v in sd.items()}, path)
+
+
+@pytest.fixture
+def reference():
+  torch.manual_seed(0)
+  return Ideogram4_6Transformer(TINY).eval()
+
+
+# --------------------------------------------------------------------------- #
+# Loading
+# --------------------------------------------------------------------------- #
+
+
+def test_bf16_transformer_matches_upstream(tmp_path, reference):
+  save_transformer({k: v.to(BF16) for k, v in reference.state_dict().items()}, tmp_path)
+  sd = P._load_indexed_or_single_state_dict(str(tmp_path), CFG.conditional_index_filename)
+  upstream = P._build_transformer(TINY, sd, CPU, BF16)
+  mine = W.load_transformer(str(tmp_path), CFG, CPU, BF16, TINY)
+  assert torch.equal(run(upstream), run(mine))
+  assert mine.rotary_emb.inv_freq.dtype == torch.float32
+
+
+def test_fp8_transformer_matches_upstream(tmp_path, reference):
+  sd = {}
+  for name, m in reference.named_modules():
+    if isinstance(m, nn.Linear) and name.startswith("layers."):
+      sd[name + ".weight"], sd[name + ".weight_scale"] = Q.quantize_weight_to_fp8(m.weight)
+      if m.bias is not None:
+        sd[name + ".bias"] = m.bias.detach().to(BF16)
+  for k, v in reference.state_dict().items():
+    sd.setdefault(k, v.to(BF16))
+  save_transformer(sd, tmp_path)
+  sd = P._load_indexed_or_single_state_dict(str(tmp_path), CFG.conditional_index_filename)
+  upstream = P._build_transformer(TINY, sd, CPU, BF16)
+  mine = W.load_transformer(str(tmp_path), CFG, CPU, BF16, TINY)
+  assert torch.equal(run(upstream), run(mine))
+
+
+def test_nf4_transformer_matches_upstream(tmp_path, reference, monkeypatch):
+  import bitsandbytes as bnb
+
+  monkeypatch.setattr(W, "_ALLOW_CPU_BNB", True)
+  q = Ideogram4_6Transformer(TINY).eval()
+  names = [n for n, m in q.named_modules() if isinstance(m, nn.Linear) and n.startswith("layers.") and "adaln" not in n]
+  Q.swap_linears_to_bnb4bit(q, {f"{n}.weight.quant_state.bitsandbytes__nf4": 0 for n in names}, compute_dtype=BF16)
+  for n in names:
+    src, dst = reference.get_submodule(n), q.get_submodule(n)
+    dst.weight = bnb.nn.Params4bit(src.weight.detach().to(BF16).clone(), requires_grad=False, quant_type="nf4")
+    if src.bias is not None:
+      dst.bias = nn.Parameter(src.bias.detach().to(BF16).clone(), requires_grad=False)
+  for name, p in reference.named_parameters():
+    if not any(name.startswith(n + ".") for n in names):
+      q.get_parameter(name).data = p.detach().to(BF16).clone()
+  q = q.to("cpu")  # quantizes the 4-bit weights
+  save_transformer(q.state_dict(), tmp_path)
+  sd = P._load_indexed_or_single_state_dict(str(tmp_path), CFG.conditional_index_filename)
+  upstream = Ideogram4_6Transformer(TINY)
+  inv = upstream.rotary_emb.inv_freq.clone()
+  Q.swap_linears_to_bnb4bit(upstream, sd, compute_dtype=BF16)
+  Q.load_bnb4bit_state_dict(upstream, sd, device=CPU, dtype=BF16)
+  upstream.rotary_emb.inv_freq = inv
+  mine = W.load_transformer(str(tmp_path), CFG, CPU, BF16, TINY)
+  assert isinstance(mine.layers[0].attention.qkv, bnb.nn.Linear4bit)
+  assert torch.equal(run(upstream.eval()), run(mine))
+
+
+# --------------------------------------------------------------------------- #
+# A tiny repo in a temporary Hugging Face cache
+# --------------------------------------------------------------------------- #
+
+
+def write_tokenizer(folder):
+  from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+
+  os.makedirs(folder, exist_ok=True)
+  tok = Tokenizer(models.BPE())
+  tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+  tok.decoder = decoders.ByteLevel()
+  trainer = trainers.BpeTrainer(
+    vocab_size=400, special_tokens=["<|endoftext|>", "<|im_start|>", "<|im_end|>"],
+    initial_alphabet=pre_tokenizers.ByteLevel.alphabet(),
+  )
+  tok.train_from_iterator(["a cat in a hat user assistant"] * 20, trainer)
+  tok.save(os.path.join(folder, "tokenizer.json"))
+  with open(os.path.join(folder, "tokenizer_config.json"), "w") as f:
+    json.dump({"tokenizer_class": "Qwen2Tokenizer", "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>",
+               "backend": "tokenizers", "bos_token": None, "unk_token": None}, f)
+
+
+@pytest.fixture(scope="module")
+def hub(tmp_path_factory):
+  from transformers import Qwen3VLConfig, Qwen3VLModel
+
+  home = tmp_path_factory.mktemp("hf")
+  folder = home / "hub" / ("models--" + REPO.replace("/", "--"))
+  snap = folder / "snapshots" / "0123abcd"
+  (folder / "refs").mkdir(parents=True)
+  (folder / "refs" / "main").write_text("0123abcd")
+  torch.manual_seed(0)
+  te = Qwen3VLModel(Qwen3VLConfig(
+    text_config=dict(hidden_size=32, intermediate_size=64, num_hidden_layers=36, num_attention_heads=2,
+                     num_key_value_heads=1, head_dim=16, vocab_size=400, max_position_embeddings=4096,
+                     rope_parameters={"rope_type": "default", "rope_theta": 5000000,
+                                      "mrope_section": [4, 2, 2], "mrope_interleaved": True}),
+    vision_config=dict(depth=2, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=32,
+                       deepstack_visual_indexes=[0]),
+  )).to(BF16)
+  te.save_pretrained(snap / "text_encoder")
+  write_tokenizer(snap / "tokenizer")
+  sd = {k: v.to(BF16).contiguous() for k, v in Ideogram4_6Transformer(TINY).state_dict().items()}
+  keys = sorted(sd)
+  (snap / "transformer").mkdir()
+  weight_map = {}
+  for i, part in enumerate((keys[: len(keys) // 2], keys[len(keys) // 2:]), 1):
+    name = f"diffusion_pytorch_model-0000{i}-of-00002.safetensors"
+    save_file({k: sd[k] for k in part}, snap / "transformer" / name)
+    weight_map.update({k: name for k in part})
+  (snap / "transformer" / "diffusion_pytorch_model.safetensors.index.json").write_text(
+    json.dumps({"metadata": {}, "weight_map": weight_map}))
+  (snap / "vae").mkdir()
+  (snap / "vae" / "diffusion_pytorch_model.safetensors").write_bytes(b"")  # the loader is patched below
+  return home
+
+
+@pytest.fixture
+def adapter(hub, monkeypatch):
+  monkeypatch.setenv("HF_HOME", str(hub))
+  monkeypatch.setenv("HF_HUB_CACHE", str(hub / "hub"))
+  monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+  import huggingface_hub.constants as C
+
+  monkeypatch.setattr(C, "HF_HUB_CACHE", str(hub / "hub"))
+  monkeypatch.setattr(C, "HF_HUB_OFFLINE", True)
+
+  def tiny_vae(path, device, dtype):
+    torch.manual_seed(0)
+    return AutoEncoder(AutoEncoderParams()).to(device=device, dtype=dtype).eval()
+
+  monkeypatch.setattr(P, "_load_autoencoder", tiny_vae)
+  monkeypatch.setattr(W, "_TRANSFORMER_CONFIG", TINY)
+  a = W.Ideogram46()
+  yield a
+  a.unload()
+
+
+def test_tokenizer_by_repo_id_fails_offline_but_local_folder_works(adapter):
+  """The v0.0.1 bug: transformers looks for tokenizer/config.json, which the repo
+  does not have; offline it cannot tell that from a missing download."""
+  from transformers import AutoTokenizer
+
+  with pytest.raises(OSError):
+    AutoTokenizer.from_pretrained(REPO, subfolder="tokenizer")
+  assert AutoTokenizer.from_pretrained(W.local_snapshot(REPO), subfolder="tokenizer")
+
+
+def test_generate_end_to_end(adapter, tmp_path, quiet):
+  req = {"repo": REPO, "device": "cpu", "prompt": "a cat in a hat", "width": 256, "height": 256,
+         "count": 1, "seed": 3, "sampler": {"steps": 2}, "output_dir": str(tmp_path), "magic": {"mode": "off"}}
+  adapter.generate(req)
+  images = [f for e, f in quiet if e == "image"]
+  assert images and os.path.isfile(images[0]["path"]) and images[0]["width"] == 256
+
+
+def test_clear_errors_for_missing_and_partial_downloads(adapter):
+  with pytest.raises(RuntimeError, match="not in your Hugging Face cache"):
+    adapter.load("test/not-downloaded", "cpu")
+  snap = W.local_snapshot(REPO)
+  shard = os.path.join(snap, "transformer", "diffusion_pytorch_model-00002-of-00002.safetensors")
+  os.rename(shard, shard + ".part")
+  try:
+    with pytest.raises(RuntimeError, match="incomplete"):
+      adapter.load(REPO, "cpu")
+  finally:
+    os.rename(shard + ".part", shard)
+
+
+# --------------------------------------------------------------------------- #
+# Memory manager, with a fake GPU
+# --------------------------------------------------------------------------- #
+
+
+class FakeGpu:
+  type = "fake"
+
+
+@pytest.fixture
+def fake_gpu(monkeypatch):
+  where: dict = {}
+  moves: list = []
+  capacity = [0]
+
+  def move(self, device):
+    where[id(self.module), self.kind] = isinstance(device, FakeGpu)
+    moves.append((self.kind, isinstance(device, FakeGpu)))
+
+  monkeypatch.setattr(W.Unit, "move", move)
+  monkeypatch.setattr(W.Unit, "on", lambda self, t: t == "fake" and where.get((id(self.module), self.kind), False))
+  monkeypatch.setattr(W, "_move", lambda value, device: value)
+  monkeypatch.setattr(
+    W.MemoryManager, "free",
+    lambda self: capacity[0] - sum(u.nbytes() for c in self.components for u in c.units if u.on("fake")),
+  )
+  mm = W.MemoryManager(FakeGpu())
+  mm.reserve = lambda name: 0
+  yield mm, capacity, moves
+  mm.close()
+
+
+class Block(nn.Module):
+  def __init__(self, d):
+    super().__init__()
+    self.a, self.b = nn.Linear(d, d), nn.Linear(d, d)
+
+  def forward(self, x):
+    return x + self.b(torch.tanh(self.a(x)))
+
+
+class Text(nn.Module):
+  def __init__(self):
+    super().__init__()
+    self.embed = nn.Embedding(16384, 1024)  # 64 MB: may run on the CPU
+    self.layers = nn.ModuleList([Block(1024) for _ in range(6)])
+    self.norm = nn.LayerNorm(1024)
+
+  def forward(self, ids):
+    h = self.embed(ids)
+    for layer in self.layers:
+      h = layer(h)
+    return self.norm(h)
+
+
+def test_memory_manager_places_streams_and_evicts(fake_gpu, reference):
+  mm, capacity, moves = fake_gpu
+  torch.manual_seed(0)
+  text, head = Text().eval(), nn.Linear(1024, 16384, bias=False).eval()
+  ids = torch.randint(0, 16384, (1, 12))
+  with torch.no_grad():
+    want = head(text(ids))
+  t = mm.add("text", text)
+  tr = mm.add("transformer", reference)
+  t.add_io(head)
+  mb = 1 << 20
+
+  def check():
+    with torch.no_grad():
+      assert torch.equal(head(text(ids)), want)
+    return {(u.kind, u.mode) for u in t.units}
+
+  capacity[0] = 10_000 * mb  # everything fits
+  assert check() == {("rest", "resident"), ("block", "resident"), ("io", "resident")}
+  run(reference)
+  assert t.gpu_bytes() > 0 and tr.gpu_bytes() > 0, "no eviction needed"
+
+  capacity[0] = t.total_bytes() - 80 * mb  # the blocks fit, the 64 MB tables do not
+  mm.invalidate()
+  run(reference)
+  modes = check()
+  assert ("io", "cpu") in modes and ("block", "resident") in modes
+  assert tr.gpu_bytes() == 0, "the transformer was moved to RAM to make room"
+
+  capacity[0] = 20 * mb  # stream the blocks: in before each forward, out after
+  mm.invalidate()
+  moves.clear()
+  modes = check()
+  streamed = [u for u in t.units if u.mode == "stream"]
+  assert streamed and all(not u.on("fake") for u in streamed)
+  assert sum(1 for kind, to_gpu in moves if kind == "block" and to_gpu) >= len(streamed)
+
+  mm.low = True  # one part at a time
+  capacity[0] = 10_000 * mb
+  mm.invalidate()
+  run(reference)
+  check()
+  assert tr.gpu_bytes() == 0
+
+
+def test_managed_pipeline_matches_unmanaged(adapter, fake_gpu, monkeypatch):
+  mm, capacity, _ = fake_gpu
+  monkeypatch.setattr(W, "_IO_MIN_BYTES", 1)  # the tiny embedding table counts as big
+  pipe = adapter.load(REPO, "cpu")
+
+  def image():
+    return np.asarray(pipe("a cat in a hat", height=256, width=256, num_steps=2, seed=5)[0])
+
+  want = image()
+  switched = []
+  real_switch = W.MemoryManager.switch
+  monkeypatch.setattr(W.MemoryManager, "switch", lambda self, c: (switched.append(c.name), real_switch(self, c)))
+  mm.add("text", pipe.text_encoder)
+  mm.add("transformer", pipe.conditional_transformer)
+  mm.add("vae", pipe.autoencoder, blocks=False)
+  capacity[0] = mm.get("text").total_bytes() // 2
+  assert np.array_equal(want, image())
+  assert switched == ["text", "transformer", "vae"]
+
+
+def test_local_magic_adapter_is_bf16_and_lm_head_is_managed(adapter, fake_gpu, monkeypatch):
+  import ideogram4
+  from accelerate import init_empty_weights
+  from peft import LoraConfig, get_peft_model
+  from transformers import Qwen3VLForConditionalGeneration
+
+  mm, capacity, _ = fake_gpu
+  monkeypatch.setattr(W, "_IO_MIN_BYTES", 1)
+
+  class Magic:  # the structure of Qwen3VlLoraMagicPrompt: shared encoder, own LM head, PEFT
+    def __init__(self, text_encoder, lora_dir):
+      self.lm_head = nn.Linear(32, 400, bias=False).to(BF16)
+      with init_empty_weights():
+        model = Qwen3VLForConditionalGeneration(text_encoder.config)
+      model.model, model.lm_head = text_encoder, self.lm_head
+      self.model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj", "v_proj"]))
+      self.device = CPU
+
+  monkeypatch.setattr(ideogram4, "Qwen3VlLoraMagicPrompt", Magic)
+  pipe = adapter.load(REPO, "cpu")
+  lora = os.path.join(adapter.root, "magic_prompt_lora")
+  os.makedirs(lora, exist_ok=True)
+  for name in ("adapter_config.json", "adapter_model.safetensors", "lm_head.safetensors", "system_prompts.json"):
+    open(os.path.join(lora, name), "a").close()
+  mm.add("text", pipe.text_encoder)
+  mm.add("transformer", pipe.conditional_transformer)
+  adapter.memory = mm
+  magic = adapter._attach_local_magic(pipe)
+  assert {p.dtype for n, p in pipe.text_encoder.named_parameters() if "lora_" in n} == {BF16}
+  assert isinstance(magic.device, FakeGpu)
+  ids = torch.tensor([[5, 6, 7, 8]])
+  capacity[0] = 10 ** 9
+  mm.ensure(mm.get("text"))
+  assert any(u.module is magic.lm_head for u in mm.get("text").units)
+  with torch.no_grad():
+    want = magic.model(input_ids=ids).logits
+  capacity[0] = 200_000
+  mm.invalidate()
+  with torch.no_grad():
+    assert torch.equal(want, magic.model(input_ids=ids).logits)
+  assert ("io", "cpu") in {(u.kind, u.mode) for u in mm.get("text").units}
+  adapter.memory = None

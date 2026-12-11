@@ -4,10 +4,10 @@
 //! `hf` (or the older `huggingface-cli`) the way a user would in a terminal;
 //! the CLI uses whatever login the user set up with `hf auth login`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::paths::find_executable;
+use crate::paths::{find_executable, home_dir};
 use crate::procs::{command, run_capture};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,7 +72,11 @@ impl HfCli {
     pub fn cmd(&self) -> Command {
         let mut c = command(&self.path);
         // Plain output: no colors or interactive widgets.
-        c.env("NO_COLOR", "1").env("HF_HUB_DISABLE_TELEMETRY", "1");
+        c.env("NO_COLOR", "1")
+            .env("HF_HUB_DISABLE_TELEMETRY", "1")
+            // Windows without Developer Mode cannot make symlinks; the cache then
+            // stores plain files, which works fine. Skip the alarming warning.
+            .env("HF_HUB_DISABLE_SYMLINKS_WARNING", "1");
         c
     }
 
@@ -124,6 +128,120 @@ impl HfCli {
             .map(|r| r.to_string())
             .collect())
     }
+}
+
+/// Where `huggingface_hub` keeps downloaded repos, resolved the way it does:
+/// `HF_HUB_CACHE`, then `HF_HOME/hub`, then `XDG_CACHE_HOME/huggingface/hub`,
+/// then `~/.cache/huggingface/hub` (also on Windows).
+pub fn hub_cache_dir() -> Option<PathBuf> {
+    let var = |k: &str| {
+        std::env::var_os(k)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    var("HF_HUB_CACHE")
+        .or_else(|| var("HUGGINGFACE_HUB_CACHE"))
+        .or_else(|| var("HF_HOME").map(|h| h.join("hub")))
+        .or_else(|| var("XDG_CACHE_HOME").map(|c| c.join("huggingface").join("hub")))
+        .or_else(|| home_dir().map(|h| h.join(".cache").join("huggingface").join("hub")))
+}
+
+/// The cache folder of one model repo (`models--owner--name`).
+pub fn repo_folder(hub: &Path, repo: &str) -> PathBuf {
+    hub.join(format!("models--{}", repo.replace('/', "--")))
+}
+
+/// The snapshot folder the `main` ref points to.
+pub fn snapshot_dir(hub: &Path, repo: &str) -> Option<PathBuf> {
+    let folder = repo_folder(hub, repo);
+    if let Ok(hash) = std::fs::read_to_string(folder.join("refs").join("main")) {
+        let dir = folder.join("snapshots").join(hash.trim());
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    // Downloaded at a pinned revision: use the only snapshot there is.
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(folder.join("snapshots"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    (dirs.len() == 1).then(|| dirs.remove(0))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoState {
+    Missing,
+    /// Some files are there but not all: an interrupted download.
+    Incomplete(Vec<String>),
+    Complete,
+}
+
+/// Files a weights component needs: the shards an index lists, or the single
+/// file that stands in for the index when there is none.
+fn component_files(root: &Path, name: &str) -> Vec<String> {
+    let Some(stem) = name.strip_suffix(".index.json") else {
+        return vec![name.to_string()];
+    };
+    let Ok(text) = std::fs::read_to_string(root.join(name)) else {
+        return vec![stem.to_string()];
+    };
+    let folder = name.rsplit_once('/').map(|(f, _)| f);
+    let mut files = vec![name.to_string()];
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+        && let Some(map) = v["weight_map"].as_object()
+    {
+        let mut shards: Vec<&str> = map.values().filter_map(|s| s.as_str()).collect();
+        shards.sort_unstable();
+        shards.dedup();
+        files.extend(shards.into_iter().map(|s| match folder {
+            Some(f) => format!("{f}/{s}"),
+            None => s.to_string(),
+        }));
+    }
+    files
+}
+
+/// Whether every file in `required` (index files expanded to their shards)
+/// is in the repo's snapshot.
+pub fn repo_state(hub: &Path, repo: &str, required: &[&str]) -> RepoState {
+    let Some(root) = snapshot_dir(hub, repo) else {
+        return RepoState::Missing;
+    };
+    let missing: Vec<String> = required
+        .iter()
+        .flat_map(|name| component_files(&root, name))
+        .filter(|f| !root.join(f).is_file())
+        .collect();
+    if missing.is_empty() {
+        RepoState::Complete
+    } else {
+        RepoState::Incomplete(missing)
+    }
+}
+
+/// Bytes under a folder (a download in progress included).
+pub fn folder_size(path: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            // symlink_metadata: snapshot links point into blobs, count blobs once.
+            let Ok(meta) = e.path().symlink_metadata() else {
+                continue;
+            };
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else if meta.is_file() {
+                total += meta.len();
+            }
+        }
+    }
+    total
 }
 
 fn probe_version(path: &PathBuf, flavor: Flavor) -> Option<String> {
@@ -235,6 +353,39 @@ mod tests {
         );
         assert_eq!(parse_version("huggingface_hub version 0.30.2\n"), "0.30.2");
         assert_eq!(parse_version("1.2.3\n"), "1.2.3");
+    }
+
+    #[test]
+    fn repo_state_checks_shards() {
+        let hub = std::env::temp_dir().join(format!("rmg-hub-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&hub);
+        let repo = "org/model";
+        let required = &[
+            "transformer/model.safetensors.index.json",
+            "vae/vae.safetensors",
+        ];
+        assert_eq!(repo_state(&hub, repo, required), RepoState::Missing);
+        let folder = repo_folder(&hub, repo);
+        let snap = folder.join("snapshots").join("abc");
+        std::fs::create_dir_all(snap.join("transformer")).unwrap();
+        std::fs::create_dir_all(snap.join("vae")).unwrap();
+        std::fs::create_dir_all(folder.join("refs")).unwrap();
+        std::fs::write(folder.join("refs").join("main"), "abc\n").unwrap();
+        std::fs::write(
+            snap.join("transformer/model.safetensors.index.json"),
+            r#"{"weight_map": {"a": "m-1.safetensors", "b": "m-2.safetensors", "c": "m-1.safetensors"}}"#,
+        )
+        .unwrap();
+        std::fs::write(snap.join("transformer/m-1.safetensors"), b"x").unwrap();
+        std::fs::write(snap.join("vae/vae.safetensors"), b"x").unwrap();
+        assert_eq!(
+            repo_state(&hub, repo, required),
+            RepoState::Incomplete(vec!["transformer/m-2.safetensors".into()])
+        );
+        std::fs::write(snap.join("transformer/m-2.safetensors"), b"xy").unwrap();
+        assert_eq!(repo_state(&hub, repo, required), RepoState::Complete);
+        assert!(folder_size(&folder) >= 4);
+        let _ = std::fs::remove_dir_all(&hub);
     }
 
     #[test]

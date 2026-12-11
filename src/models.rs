@@ -27,6 +27,8 @@ pub struct Variant {
     pub label: &'static str,
     pub repo: &'static str,
     pub download: &'static str,
+    /// Approximate download size, for the progress bar.
+    pub download_bytes: u64,
     /// Only runs on CUDA / ROCm GPUs (not Apple Silicon or CPU).
     pub gpu_only: bool,
     pub note: &'static str,
@@ -78,6 +80,9 @@ pub struct ModelSpec {
     pub sampler: Sampler,
     pub limits: Limits,
     pub presets: &'static [Preset],
+    /// Files every variant's repo must hold before the model can load. An
+    /// `.index.json` stands for itself and every shard it lists.
+    pub required_files: &'static [&'static str],
     /// pip requirement for the model's inference code, pinned to a commit.
     pub python_requirements: &'static [&'static str],
 }
@@ -117,24 +122,27 @@ pub const MODELS: &[ModelSpec] = &[ModelSpec {
             label: "bf16 (full precision)",
             repo: "ideogram-ai/Ideogram-4.6-dev",
             download: "38 GB",
+            download_bytes: 38_000_000_000,
             gpu_only: false,
-            note: "Best quality. Runs on CUDA, ROCm, Apple Silicon and CPU.",
+            note: "Best quality. Runs on CUDA, ROCm, Apple Silicon and CPU. Needs lots of RAM (about 40 GB).",
         },
         Variant {
             key: "fp8",
             label: "fp8",
             repo: "ideogram-ai/Ideogram-4.6-dev-fp8",
             download: "21 GB",
+            download_bytes: 21_000_000_000,
             gpu_only: false,
-            note: "Fits on one 24 GB GPU. Runs on all hardware.",
+            note: "Fits on one 24 GB GPU; smaller GPUs work too, more slowly, as parts move between RAM and GPU. Runs on all hardware.",
         },
         Variant {
             key: "nf4",
             label: "nf4 (4-bit)",
             repo: "ideogram-ai/Ideogram-4.6-dev-nf4",
             download: "14 GB",
+            download_bytes: 14_300_000_000,
             gpu_only: true,
-            note: "Smallest. NVIDIA CUDA or AMD ROCm GPUs only (bitsandbytes).",
+            note: "Smallest, and the one for 8-16 GB GPUs. NVIDIA CUDA or AMD ROCm GPUs only (bitsandbytes).",
         },
     ],
     features: Features {
@@ -158,6 +166,20 @@ pub const MODELS: &[ModelSpec] = &[ModelSpec {
     },
     limits: Limits::IDEOGRAM_46,
     presets: IDEOGRAM_46_PRESETS,
+    // Every variant repo is self-contained: transformer, text encoder,
+    // tokenizer, VAE and the magic-prompt LoRA are all in it.
+    required_files: &[
+        "transformer/diffusion_pytorch_model.safetensors.index.json",
+        "vae/diffusion_pytorch_model.safetensors",
+        "text_encoder/config.json",
+        "text_encoder/model.safetensors.index.json",
+        "tokenizer/tokenizer_config.json",
+        "tokenizer/tokenizer.json",
+        "magic_prompt_lora/adapter_config.json",
+        "magic_prompt_lora/adapter_model.safetensors",
+        "magic_prompt_lora/lm_head.safetensors",
+        "magic_prompt_lora/system_prompts.json",
+    ],
     python_requirements: &[
         "ideogram-4-6 @ https://github.com/ideogram-oss/ideogram4.6/archive/8d4685de27e2ba222dee8c757842c923f4cbb67d.zip",
     ],
