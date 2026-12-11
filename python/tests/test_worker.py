@@ -761,3 +761,215 @@ def test_corrupt_index_reported_as_incomplete(adapter):
     with open(index, "w", encoding="utf-8") as f:
       f.write(orig)
 
+
+def test_compact_conditioning_matches_upstream_and_caches_projection():
+  """Compact text conditioning encodes only active text tokens, caches llm_cond_proj
+  across denoising steps, and matches upstream Ideogram4_6Pipeline numerically."""
+  import copy
+  from PIL import Image
+  from ideogram4 import Ideogram4_6Pipeline, Ideogram4_6PipelineConfig
+  from ideogram4.autoencoder import AutoEncoder, AutoEncoderParams
+  from ideogram4.modeling_ideogram4_6 import Ideogram4_6Config, Ideogram4_6Transformer
+  from transformers import Qwen3VLConfig, Qwen3VLModel
+
+  torch.manual_seed(0)
+  te_cfg = Qwen3VLConfig(
+    text_config=dict(
+      hidden_size=32, intermediate_size=64, num_hidden_layers=36, num_attention_heads=4,
+      num_key_value_heads=2, vocab_size=128, max_position_embeddings=512,
+      rope_parameters={"rope_type": "default", "rope_theta": 5000000,
+                       "mrope_section": [4, 2, 2], "mrope_interleaved": True},
+    ),
+    vision_config=dict(
+      depth=2, hidden_size=32, intermediate_size=64, num_heads=4, out_hidden_size=32,
+      deepstack_visual_indexes=[0],
+    ),
+  )
+  tr_cfg = Ideogram4_6Config(
+    emb_dim=32, num_layers=2, num_heads=2, intermediate_size=64, adanln_dim=16,
+    in_channels=128, ref_in_channels=512, llm_features_dim=32 * 13, mrope_section=(4, 2, 2),
+  )
+  te = Qwen3VLModel(te_cfg).to(torch.float32).eval()
+  tr = Ideogram4_6Transformer(tr_cfg).to(torch.float32).eval()
+  ae = AutoEncoder(AutoEncoderParams(ch=32, ch_mult=[1, 1, 1, 1], num_res_blocks=1)).to(torch.float32).eval()
+
+  class DummyTok:
+    def __call__(self, text, return_tensors="pt", add_special_tokens=False):
+      ids = [((ord(c) % 100) + 1) for c in text[:24]]
+      return {"input_ids": torch.tensor([ids], dtype=torch.long)}
+
+  cfg = Ideogram4_6PipelineConfig()
+  ref_pipe = Ideogram4_6Pipeline(copy.deepcopy(tr), copy.deepcopy(te), DummyTok(), copy.deepcopy(ae), cfg, CPU, torch.float32)
+  opt_pipe = Ideogram4_6Pipeline(tr, te, DummyTok(), ae, cfg, CPU, torch.float32)
+  W._install_compact_conditioning(opt_pipe)
+
+  proj_calls = [0]
+  opt_pipe.conditional_transformer.llm_cond_proj.register_forward_pre_hook(
+    lambda _m, _a: proj_calls.__setitem__(0, proj_calls[0] + 1)
+  )
+
+  for prompt, refs in [
+    ("a bright red cube", [[]]),
+    ("turn the cube blue", [[Image.new("RGB", (256, 256), (90, 140, 210))]]),
+  ]:
+    proj_calls[0] = 0
+    inputs = opt_pipe._build_inputs([prompt], refs, height=256, width=256)
+    compact_feats = opt_pipe._encode_text(inputs["token_ids"], inputs["text_position_ids"], inputs["indicator"])
+    assert compact_feats.shape[1] < inputs["token_ids"].shape[1] // 4
+
+    want = np.asarray(ref_pipe(prompt, reference_images=refs, height=256, width=256, num_steps=3, seed=7, snapback=False)[0])
+    got = np.asarray(opt_pipe(prompt, reference_images=refs, height=256, width=256, num_steps=3, seed=7, snapback=False)[0])
+    assert proj_calls[0] == 1, "llm_cond_proj should run once and be cached across denoising steps"
+    assert np.max(np.abs(want.astype(np.int16) - got.astype(np.int16))) <= 1
+
+
+def test_zero_copy_streaming_and_quant_state_cloning():
+  """Zero-copy-back staging clones Params4bit + QuantState without mutating the CPU shadow
+  and restores exact original CPU tensor references on stage_out() and move('cpu')."""
+  import bitsandbytes as bnb
+
+  layer = bnb.nn.Linear4bit(64, 64, bias=True, compute_dtype=BF16, compress_statistics=True, quant_type="nf4")
+  qs = bnb.functional.QuantState(
+    absmax=torch.ones(64, dtype=torch.uint8),
+    shape=torch.Size((64, 64)),
+    code=torch.linspace(-1, 1, 16, dtype=torch.float32),
+    blocksize=64,
+    quant_type="nf4",
+    dtype=BF16,
+    offset=torch.tensor(0.5, dtype=torch.float32),
+    state2=bnb.functional.QuantState(
+      absmax=torch.ones(1, dtype=torch.float32),
+      shape=torch.Size((64,)),
+      code=torch.linspace(0, 1, 256, dtype=torch.float32),
+      blocksize=256,
+      quant_type="fp8",
+      dtype=torch.float32,
+    ),
+  )
+  orig_weight = bnb.nn.Params4bit(
+    torch.zeros((2048, 1), dtype=torch.uint8),
+    requires_grad=False, quant_state=qs, blocksize=64, compress_statistics=True,
+    quant_type="nf4", bnb_quantized=True, module=layer,
+  )
+  layer._parameters["weight"] = orig_weight
+  layer.quant_state = qs
+  layer.register_buffer("buf", torch.arange(8, dtype=BF16))
+  orig_bias = layer._parameters["bias"]
+  orig_buf = layer._buffers["buf"]
+
+  # Cloning QuantState produces independent tensors so CPU shadow stays untouched.
+  cloned_qs = W._clone_quant_state(qs, CPU)
+  assert cloned_qs is not qs and cloned_qs.state2 is not qs.state2
+  assert torch.equal(cloned_qs.absmax, qs.absmax) and torch.equal(cloned_qs.offset, qs.offset)
+  assert torch.equal(cloned_qs.state2.absmax, qs.state2.absmax)
+
+  unit = W.Unit(layer, "block")
+  unit.mode = "stream"
+  # Exercise snapshot capture + replacement + restore directly on CPU tensors.
+  unit._cpu_snapshot = [(layer, dict(layer._parameters), dict(layer._buffers), layer.quant_state)]
+  layer._parameters["weight"] = W._copy_param_to_device(orig_weight, CPU)
+  layer.quant_state = layer._parameters["weight"].quant_state
+  layer._parameters["bias"] = W._copy_param_to_device(orig_bias, CPU)
+  layer._buffers["buf"] = orig_buf.clone()
+  assert layer._parameters["weight"] is not orig_weight
+
+  unit.stage_out()
+  assert layer._parameters["weight"] is orig_weight
+  assert layer.quant_state is qs
+  assert layer._parameters["bias"] is orig_bias
+  assert layer._buffers["buf"] is orig_buf
+
+  unit.move("cpu")
+  assert unit._cpu_snapshot is None
+  assert layer._parameters["weight"] is orig_weight
+
+
+def test_visual_offloaded_during_text_only_and_kept_for_edit(fake_gpu):
+  """When not editing (magic_refs=False), visual rest and visual blocks stay off GPU
+  to save VRAM for language_model layers + LoRA; edit mode brings visual back."""
+  from transformers import Qwen3VLConfig, Qwen3VLModel
+
+  mm, capacity, _ = fake_gpu
+  cfg = Qwen3VLConfig(
+    text_config=dict(
+      hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=2,
+      num_key_value_heads=1, head_dim=32, vocab_size=400, max_position_embeddings=512,
+      rope_parameters={"rope_type": "default", "rope_theta": 5000000,
+                       "mrope_section": [8, 4, 4], "mrope_interleaved": True},
+    ),
+    vision_config=dict(
+      depth=4, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=64,
+      deepstack_visual_indexes=[0],
+    ),
+  )
+  te = Qwen3VLModel(cfg).to(BF16).eval()
+  comp = mm.add("text", te)
+  vis_units = [u for u in comp.units if u.is_visual]
+  lm_units = [u for u in comp.units if not u.is_visual and u.kind == "block"]
+  assert vis_units and any(u.kind == "rest" for u in vis_units) and any(u.kind == "block" for u in vis_units)
+
+  # Text-only: even with abundant VRAM, visual stays off GPU and does not report streaming.
+  capacity[0] = 10 ** 9
+  mm.hint(1024, 1024, magic_refs=False, magic_active=True)
+  mm.ensure(comp)
+  assert all(u.mode == "stream" and not u.on("fake") for u in vis_units)
+  assert all(u.mode == "resident" and u.on("fake") for u in lm_units)
+  assert not comp.has_streamed()
+  assert "streamed" not in comp.note
+
+  # Edit mode: visual participates in placement and its rest modules move to GPU.
+  mm.hint(1024, 1024, magic_refs=True, magic_active=True)
+  mm.ensure(comp)
+  assert all(u.mode == "resident" and u.on("fake") for u in vis_units if u.kind == "rest")
+
+
+def test_local_magic_emits_live_token_progress_and_decode_status(adapter, tmp_path, quiet, monkeypatch):
+  """Local Magic Prompt emits quiet live token status updates and summary logs,
+  and generate() emits quiet Decoding image status before VAE decode."""
+  lm_head = nn.Linear(8, 16, bias=False)
+
+  class FakeGen:
+    def __init__(self):
+      self.lm_head = lm_head
+
+  class FakeMagic:
+    seed = 0
+
+    def __init__(self):
+      self.model = FakeGen()
+
+    def _generate(self, system_prompt, user_content):
+      for _ in range(3):
+        with torch.no_grad():
+          lm_head(torch.zeros(1, 1, 8))
+      return "ok"
+
+    def expand(self, prompt, aspect_ratio="1:1", reference_images=None):
+      self._generate("sys1", [])
+      self._generate("sys2", [])
+      return prompt
+
+  fake = FakeMagic()
+  orig_gen = fake._generate
+  with monkeypatch.context() as mp:
+    mp.setattr(adapter, "load", lambda repo, dev, mem="auto": object())
+    mp.setattr(adapter, "_attach_local_magic", lambda pipe: fake)
+    adapter.local_magic = None
+    out = adapter.expand({"repo": REPO, "prompt": "a dog", "magic": {"mode": "local"}}, [], 1)
+  assert out == "a dog"
+  assert fake._generate == orig_gen, "_generate wrapper must be restored in finally"
+  quiet_statuses = [f["message"] for e, f in quiet if e == "status" and f.get("quiet")]
+  logs = [f["message"] for e, f in quiet if e == "log"]
+  assert any("brief 1/2" in m and "tokens" in m for m in quiet_statuses)
+  assert any("caption 2/2" in m and "tokens" in m for m in quiet_statuses)
+  assert any("brief 1/2" in m and "3 tokens" in m for m in logs)
+  assert any("caption 2/2" in m and "3 tokens" in m for m in logs)
+
+  quiet.clear()
+  adapter.local_magic = None
+  req = {"repo": REPO, "device": "cpu", "prompt": "a dog", "width": 256, "height": 256,
+         "count": 1, "seed": 4, "sampler": {"steps": 1}, "output_dir": str(tmp_path), "magic": {"mode": "off"}}
+  adapter.generate(req)
+  assert any(e == "status" and f.get("quiet") and f.get("message") == "Decoding image..." for e, f in quiet)
+
+
