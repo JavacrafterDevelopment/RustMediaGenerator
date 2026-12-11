@@ -1,0 +1,27 @@
+[package]
+name = "rust-media-generator"
+version = "0.0.1"
+edition = "2024"
+description = "Portable desktop app for generating and editing images with local AI models"
+publish = false
+
+[[bin]]
+name = "RustMediaGenerator"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "wayland", "x11"] }
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+open = "5.4"
+rfd = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

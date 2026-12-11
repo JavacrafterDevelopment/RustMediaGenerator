@@ -1,0 +1,8 @@
+This download bundles uv (https://github.com/astral-sh/uv), by Astral Software Inc.,
+licensed under either of the Apache License 2.0 or the MIT license. The app uses it
+only to set up a private Python runtime inside the RustMediaGenerator-data folder.
+
+Model weights are not included. They are downloaded by your own Hugging Face CLI and
+are subject to their own licenses (Ideogram 4.6 dev: Ideogram 4.6 Non-Commercial).
+The model's inference code (github.com/ideogram-oss/ideogram4.6) is Apache-2.0 and is
+installed into the private runtime when you click "Install engine".

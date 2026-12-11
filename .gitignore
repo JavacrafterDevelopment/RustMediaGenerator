@@ -1,0 +1,56 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# App data created next to the executable (settings, Python runtime, outputs)
+RustMediaGenerator-data/
+/dist/
+
+# Hugging Face and model data: never commit any of it
+.cache/
+.huggingface/
+huggingface/
+hf_cache/
+hub/
+models/
+weights/
+checkpoints/
+magic_prompt_lora/
+*.safetensors
+*.safetensors.index.json
+*.ckpt
+*.pt
+*.pth
+*.bin
+*.gguf
+*.onnx
+*.msgpack
+*.h5
+*.lock.hf
+.no_exist/
+token
+stored_tokens
+HF_TOKEN*
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Generated images
+outputs/
+*.png
+*.jpg
+*.jpeg
+*.webp
+!docs/**/*.png
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log
