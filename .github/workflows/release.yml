@@ -2,9 +2,13 @@ name: Release
 
 # Push a tag like v0.0.1 (or run this workflow by hand with a tag) to build the
 # portable macOS Apple Silicon and Windows apps and publish them as a release.
+# Pull requests (and claude/* branches) run the same build and packaging, and
+# upload the zips as workflow artifacts, without publishing anything.
 on:
   push:
     tags: ["v*"]
+    branches: ["claude/**"]
+  pull_request:
   workflow_dispatch:
     inputs:
       tag:
@@ -18,7 +22,7 @@ permissions:
 env:
   # The uv build bundled next to the app; it sets up the private Python runtime.
   UV_VERSION: "0.11.32"
-  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  TAG: ${{ github.event.inputs.tag || (startsWith(github.ref, 'refs/tags/') && github.ref_name) || 'dev' }}
 
 jobs:
   build:
@@ -104,6 +108,7 @@ jobs:
 
   release:
     needs: build
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
