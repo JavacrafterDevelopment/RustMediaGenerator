@@ -201,7 +201,8 @@ def adapter(hub, monkeypatch):
 
   def tiny_vae(path, device, dtype):
     torch.manual_seed(0)
-    return AutoEncoder(AutoEncoderParams()).to(device=device, dtype=dtype).eval()
+    params = AutoEncoderParams(ch=32, ch_mult=[1, 1, 1, 1], num_res_blocks=1)
+    return AutoEncoder(params).to(device=device, dtype=dtype).eval()
 
   monkeypatch.setattr(P, "_load_autoencoder", tiny_vae)
   monkeypatch.setattr(W, "_TRANSFORMER_CONFIG", TINY)
@@ -420,3 +421,343 @@ def test_local_magic_adapter_is_bf16_and_lm_head_is_managed(adapter, fake_gpu, m
     assert torch.equal(want, magic.model(input_ids=ids).logits)
   assert ("io", "cpu") in {(u.kind, u.mode) for u in mm.get("text").units}
   adapter.memory = None
+
+
+def _build_nf4_transformer_sd(reference):
+  import bitsandbytes as bnb
+
+  q = Ideogram4_6Transformer(TINY).eval()
+  names = [n for n, m in q.named_modules() if isinstance(m, nn.Linear) and n.startswith("layers.") and "adaln" not in n]
+  Q.swap_linears_to_bnb4bit(q, {f"{n}.weight.quant_state.bitsandbytes__nf4": 0 for n in names}, compute_dtype=BF16)
+  for n in names:
+    src, dst = reference.get_submodule(n), q.get_submodule(n)
+    dst.weight = bnb.nn.Params4bit(src.weight.detach().to(BF16).clone(), requires_grad=False, quant_type="nf4")
+    if src.bias is not None:
+      dst.bias = nn.Parameter(src.bias.detach().to(BF16).clone(), requires_grad=False)
+  for name, p in reference.named_parameters():
+    if not any(name.startswith(n + ".") for n in names):
+      q.get_parameter(name).data = p.detach().to(BF16).clone()
+  return q.to("cpu").state_dict()
+
+
+def test_nf4_cpu_staging_and_quant_state_bytes(tmp_path, reference):
+  """Regression: managed CUDA loads stage the nf4 transformer on CPU when VRAM
+  already holds the text encoder, and Unit.nbytes must include QuantState."""
+  import bitsandbytes as bnb
+
+  assert not W._ALLOW_CPU_BNB
+  save_transformer(_build_nf4_transformer_sd(reference), tmp_path)
+
+  # Direct CPU load without allow_cpu_bnb is still rejected.
+  with pytest.raises(RuntimeError, match="NVIDIA \\(CUDA\\) or AMD \\(ROCm\\)"):
+    W.load_transformer(str(tmp_path), CFG, CPU, BF16, TINY)
+
+  # Managed CUDA staging on CPU succeeds and sets module.quant_state.
+  mine = W.load_transformer(str(tmp_path), CFG, CPU, BF16, TINY, allow_cpu_bnb=True)
+  qkv = mine.layers[0].attention.qkv
+  assert isinstance(qkv, bnb.nn.Linear4bit)
+  assert qkv.quant_state is qkv.weight.quant_state and qkv.quant_state is not None
+
+  # Unit.nbytes must count quant_state tensors (absmax, code, nested state).
+  unit = W.Unit(mine.layers[0], "block")
+  raw_bytes = sum(t.numel() * t.element_size() for t in [*mine.layers[0].parameters(), *mine.layers[0].buffers()])
+  qs_bytes = sum(q.numel() * q.element_size() for p in mine.layers[0].parameters() for q in W._quant_state_tensors(p))
+  assert qs_bytes > 0
+  assert unit.nbytes() == raw_bytes + qs_bytes
+
+
+def test_managed_cuda_load_stages_nf4_transformer_and_handles_low_vram_and_oom(
+  adapter, tmp_path, reference, monkeypatch
+):
+  """Reproduces the exact crash: loading an nf4 repo on CUDA when the transformer
+  does not fit in remaining VRAM and must stage on CPU, plus memory='low' and OOM fallback."""
+  import ideogram4
+
+  # Write a complete nf4 stand-in repo into a local directory.
+  repo = tmp_path / "ideogram-4.6-dev-nf4"
+  snap = W.local_snapshot(REPO)
+  import shutil
+  shutil.copytree(os.path.join(snap, "text_encoder"), repo / "text_encoder")
+  shutil.copytree(os.path.join(snap, "tokenizer"), repo / "tokenizer")
+  shutil.copytree(os.path.join(snap, "vae"), repo / "vae")
+  save_transformer(_build_nf4_transformer_sd(reference), repo)
+
+  # Simulate an NVIDIA CUDA GPU on this CPU-only test host.
+  free_mem = [0]
+  monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+  monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+  monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+  monkeypatch.setattr(torch.cuda, "memory_allocated", lambda dev=None: 0)
+  monkeypatch.setattr(torch.cuda, "mem_get_info", lambda dev=None: (free_mem[0], 8 * W.GIB))
+
+  seen_devices: list[tuple[str, str]] = []
+  real_load_te = W.load_text_encoder
+  real_load_tr = W.load_transformer
+  fail_cuda_te = [False]
+
+  def fake_load_te(root, cfg, dev, dtype):
+    seen_devices.append(("te", dev.type))
+    if fail_cuda_te[0] and dev.type == "cuda":
+      raise torch.cuda.OutOfMemoryError("simulated OOM during text encoder load")
+    return real_load_te(root, cfg, CPU, dtype)
+
+  def spy_load_tr(root, cfg, dev, dtype, tcfg=None, *, allow_cpu_bnb=False):
+    seen_devices.append(("tr", dev.type))
+    # Run the REAL nf4 loader on CPU with _ALLOW_CPU_BNB=False!
+    return real_load_tr(root, cfg, dev, dtype, tcfg, allow_cpu_bnb=allow_cpu_bnb)
+
+  def fake_load_ae(path, dev, dtype):
+    seen_devices.append(("ae", dev.type))
+    return AutoEncoder(AutoEncoderParams(ch=32, ch_mult=[1, 1, 1, 1], num_res_blocks=1)).to(dtype=dtype).eval()
+
+  class FakePipe:
+    def __init__(self, conditional_transformer, text_encoder, text_tokenizer, autoencoder, config, device, dtype):
+      self.conditional_transformer = conditional_transformer
+      self.text_encoder = text_encoder
+      self.text_tokenizer = text_tokenizer
+      self.autoencoder = autoencoder
+      self.config = config
+      self.device = device
+      self.dtype = dtype
+
+  monkeypatch.setattr(W, "load_text_encoder", fake_load_te)
+  monkeypatch.setattr(W, "load_transformer", spy_load_tr)
+  monkeypatch.setattr(P, "_load_autoencoder", fake_load_ae)
+  monkeypatch.setattr(ideogram4, "Ideogram4_6Pipeline", FakePipe)
+
+  # Case 1: memory="auto" with insufficient free VRAM -> transformer stages on CPU and succeeds!
+  free_mem[0] = 0
+  seen_devices.clear()
+  pipe = adapter.load(str(repo), "cuda", "auto")
+  assert seen_devices == [("te", "cpu"), ("tr", "cpu"), ("ae", "cpu")]
+  assert adapter.memory is not None and not adapter.memory.low
+  assert pipe.device == torch.device("cuda", 0)
+
+  # Case 2: memory="low" -> ALWAYS stages on CPU even if 100 GB VRAM is free.
+  free_mem[0] = 100 * W.GIB
+  seen_devices.clear()
+  adapter.load(str(repo), "cuda", "low")
+  assert seen_devices == [("te", "cpu"), ("tr", "cpu"), ("ae", "cpu")]
+  assert adapter.memory is not None and adapter.memory.low
+
+  # Case 3: memory="auto" where fits() says True for te, then CUDA OOMs -> falls back to CPU!
+  adapter.unload()
+  free_mem[0] = 100 * W.GIB
+  fail_cuda_te[0] = True
+  seen_devices.clear()
+  # Only let transformer stage on CPU by dropping free_mem once te falls back.
+  orig_fake_te = fake_load_te
+
+  def te_then_tight(root, cfg, dev, dtype):
+    res = orig_fake_te(root, cfg, dev, dtype)
+    free_mem[0] = 0
+    return res
+
+  monkeypatch.setattr(W, "load_text_encoder", te_then_tight)
+  adapter.load(str(repo), "cuda", "auto")
+  assert seen_devices == [("te", "cuda"), ("te", "cpu"), ("tr", "cpu"), ("ae", "cpu")]
+
+
+def test_fp8_local_magic_managed_without_hook_collision(adapter, fake_gpu, tmp_path, monkeypatch):
+  """Regression: FP8 text encoders under MemoryManager previously crashed in
+  HookedLora (rest children already had forward hooks) and leaked LoRA weights on GPU."""
+  from peft import LoraConfig, get_peft_model
+  from transformers import GenerationConfig, Qwen3VLConfig, Qwen3VLForConditionalGeneration, Qwen3VLModel
+  from ideogram4 import lora_magic_prompt as LMP
+
+  mm, capacity, _ = fake_gpu
+  cfg = Qwen3VLConfig(
+    text_config=dict(
+      hidden_size=32, intermediate_size=64, num_hidden_layers=4, num_attention_heads=2,
+      num_key_value_heads=1, head_dim=16, vocab_size=400, max_position_embeddings=512,
+      rope_parameters={"rope_type": "default", "rope_theta": 5000000,
+                       "mrope_section": [4, 2, 2], "mrope_interleaved": True},
+    ),
+    vision_config=dict(
+      depth=4, hidden_size=32, intermediate_size=64, num_heads=2, out_hidden_size=32,
+      deepstack_visual_indexes=[0],
+    ),
+  )
+
+  # Build a LoRA targeting both decoder layers and visual.merger (a rest child!).
+  torch.manual_seed(0)
+  base_gen = Qwen3VLForConditionalGeneration(cfg).to(BF16)
+  lora_dir = tmp_path / "magic_prompt_lora"
+  peft_m = get_peft_model(base_gen, LoraConfig(r=4, lora_alpha=8, target_modules=["q_proj", "v_proj", "linear_fc1"]))
+  # Non-zero lora_B so enabling the adapter produces an observable delta.
+  for n, p in peft_m.named_parameters():
+    if "lora_B" in n:
+      p.data.fill_(0.05)
+  peft_m.save_pretrained(lora_dir)
+  save_file({"lm_head.weight": base_gen.lm_head.weight.detach().to(BF16).contiguous()}, lora_dir / "lm_head.safetensors")
+  (lora_dir / "system_prompts.json").write_text(
+    json.dumps({k: {"text": "sys"} for k in ("text_to_image_brief", "text_to_image_caption", "image_to_image")})
+  )
+  GenerationConfig(eos_token_id=2, pad_token_id=0).save_pretrained(lora_dir)
+
+  def make_fp8_encoder():
+    torch.manual_seed(7)
+    m = Qwen3VLModel(cfg).to(BF16)
+    sd = {}
+    for name, mod in m.named_modules():
+      if isinstance(mod, nn.Linear):
+        sd[name + ".weight"], sd[name + ".weight_scale"] = Q.quantize_weight_to_fp8(mod.weight)
+        if mod.bias is not None:
+          sd[name + ".bias"] = mod.bias.detach().to(BF16)
+    for k, v in m.state_dict().items():
+      sd.setdefault(k, v.to(BF16))
+    fp8_m = Qwen3VLModel(cfg).to(BF16)
+    Q.swap_linears_to_fp8(fp8_m, sd, compute_dtype=BF16)
+    Q.load_fp8_state_dict(fp8_m, sd, device=CPU, dtype=BF16, assign=True, strict=False)
+    return fp8_m.eval()
+
+  monkeypatch.setattr(LMP.AutoProcessor, "from_pretrained", lambda path: None)
+
+  # Reference: unmanaged upstream Qwen3VlLoraMagicPrompt (HookedLora).
+  ref_te = make_fp8_encoder()
+  ref_magic = LMP.Qwen3VlLoraMagicPrompt(ref_te, str(lora_dir))
+
+  # Managed: MemoryManager hooks registered first (including visual.merger.linear_fc1!).
+  te = make_fp8_encoder()
+  text_comp = mm.add("text", te)
+  before_bytes = text_comp.total_bytes()
+  assert te.visual.merger.linear_fc1._forward_hooks, "precondition: rest child is hooked"
+
+  class DummyPipe:
+    text_encoder = te
+    dtype = BF16
+
+  adapter.root = str(tmp_path)
+  adapter.memory = mm
+  magic = adapter._attach_local_magic(DummyPipe())
+
+  # LoRA buffers live on modules, are counted by MemoryManager, and move/evict cleanly.
+  assert hasattr(te.visual.merger.linear_fc1, "_rmg_lora_a")
+  assert hasattr(te.language_model.layers[0].self_attn.q_proj, "_rmg_lora_a")
+  mm.ensure(text_comp)
+  assert text_comp.total_bytes() > before_bytes
+
+  ids = torch.tensor([[1, 5, 6, 7]])
+  with torch.no_grad():
+    want_off = ref_magic.model(input_ids=ids).logits
+    with ref_magic._adapter_enabled():
+      want_on = ref_magic.model(input_ids=ids).logits
+  assert not torch.equal(want_off, want_on)
+
+  # Works both resident and streaming, matching upstream HookedLora exactly.
+  capacity[0] = 1  # force streaming + CPU IO
+  mm.invalidate()
+  with torch.no_grad():
+    got_off = magic.model(input_ids=ids).logits
+    with magic._adapter_enabled():
+      got_on = magic.model(input_ids=ids).logits
+  assert torch.equal(want_off, got_off)
+  assert torch.equal(want_on, got_on)
+
+  # Eviction frees all units including LoRA buffers.
+  mm.evict_all()
+  assert text_comp.gpu_bytes() == 0
+  adapter.memory = None
+
+
+def test_language_layers_prioritized_over_visual_blocks(fake_gpu):
+  """Qwen3VL puts visual before language_model; MemoryManager should keep
+  language_model.layers resident ahead of visual.blocks when VRAM is tight."""
+  from transformers import Qwen3VLConfig, Qwen3VLModel
+
+  mm, capacity, _ = fake_gpu
+  cfg = Qwen3VLConfig(
+    text_config=dict(
+      hidden_size=64, intermediate_size=128, num_hidden_layers=4, num_attention_heads=2,
+      num_key_value_heads=1, head_dim=32, vocab_size=400, max_position_embeddings=512,
+      rope_parameters={"rope_type": "default", "rope_theta": 5000000,
+                       "mrope_section": [8, 4, 4], "mrope_interleaved": True},
+    ),
+    vision_config=dict(
+      depth=4, hidden_size=64, intermediate_size=128, num_heads=2, out_hidden_size=64,
+      deepstack_visual_indexes=[0],
+    ),
+  )
+  te = Qwen3VLModel(cfg).to(BF16).eval()
+  comp = mm.add("text", te)
+  lm_set = {id(m) for m in te.language_model.layers}
+  vis_set = {id(m) for m in te.visual.blocks}
+  rest_bytes = sum(u.nbytes() for u in comp.units if u.kind in ("rest", "direct"))
+  lm_bytes = sum(u.nbytes() for u in comp.units if id(u.module) in lm_set)
+  max_block = max(u.nbytes() for u in comp.units if u.kind == "block")
+  # Enough for rest + all language layers + 1 streamed block headroom, not visual blocks.
+  capacity[0] = rest_bytes + lm_bytes + max_block
+  mm.ensure(comp)
+  assert all(u.mode == "resident" for u in comp.units if id(u.module) in lm_set)
+  assert all(u.mode == "stream" for u in comp.units if id(u.module) in vis_set)
+
+
+def test_hint_invalidates_active_and_first_run_sets_magic_refs(adapter, fake_gpu, monkeypatch):
+  """Changing resolution/refs must re-place the active component, and expand()
+  must pass magic_refs=True even on the first run before load() creates MemoryManager."""
+  mm, capacity, _ = fake_gpu
+  text = Text().eval()
+  comp = mm.add("text", text)
+  capacity[0] = 10 ** 9
+  mm.ensure(comp)
+  assert mm.active is comp
+  mm.hint(2048, 2048, ref_tokens=100, magic_refs=True)
+  assert mm.active is None
+
+  # First-run expand(): memory starts as None, is created inside load(), and must receive magic_refs=True.
+  seen_hint = []
+  real_ensure = mm.ensure
+
+  def spy_ensure(c):
+    seen_hint.append(mm.magic_refs)
+    return real_ensure(c)
+
+  mm.ensure = spy_ensure
+
+  class FakeMagic:
+    seed = 0
+
+    def expand(self, prompt, aspect_ratio="1:1", reference_images=None):
+      return prompt
+
+  def fake_load(repo, device, memory="auto"):
+    adapter.memory = mm
+    return object()
+
+  monkeypatch.setattr(adapter, "load", fake_load)
+  monkeypatch.setattr(adapter, "_attach_local_magic", lambda pipe: FakeMagic())
+  adapter.memory = None
+  from PIL import Image
+  adapter.expand({"repo": REPO, "prompt": "edit", "magic": {"mode": "local"}}, [Image.new("RGB", (64, 64))], 1)
+  assert seen_hint == [True]
+  adapter.memory = None
+
+
+def test_streamed_block_headroom_reserved_in_place(fake_gpu):
+  mm, capacity, _ = fake_gpu
+  text = Text().eval()
+  comp = mm.add("text", text)
+  rest_bytes = sum(u.nbytes() for u in comp.units if u.kind in ("rest", "direct"))
+  block_bytes = next(u.nbytes() for u in comp.units if u.kind == "block")
+  # Budget for rest + 3 blocks (6 blocks total -> must stream). Reserving 1 block
+  # for streaming headroom means at most 2 blocks stay resident, leaving room for the 3rd.
+  capacity[0] = rest_bytes + 3 * block_bytes
+  mm.ensure(comp)
+  resident_blocks = [u for u in comp.units if u.kind == "block" and u.mode == "resident"]
+  stream_blocks = [u for u in comp.units if u.kind == "block" and u.mode == "stream"]
+  assert len(resident_blocks) == 2 and len(stream_blocks) == 4
+
+
+def test_corrupt_index_reported_as_incomplete(adapter):
+  snap = W.local_snapshot(REPO)
+  index = os.path.join(snap, "transformer", "diffusion_pytorch_model.safetensors.index.json")
+  orig = open(index, encoding="utf-8").read()
+  try:
+    with open(index, "w", encoding="utf-8") as f:
+      f.write("{truncated")
+    with pytest.raises(RuntimeError, match="incomplete"):
+      adapter.load(REPO, "cpu")
+  finally:
+    with open(index, "w", encoding="utf-8") as f:
+      f.write(orig)
+

@@ -105,5 +105,7 @@ inference code, an adapter class in `python/worker.py`.
 ## Releases
 
 `.github/workflows/release.yml` builds the macOS Apple Silicon `.app` and the Windows `.exe`,
-bundles uv, zips them and publishes a GitHub release. It runs when a `v*` tag is pushed
-(for example `git tag v0.0.1 && git push origin v0.0.1`), or by hand from the Actions tab.
+bundles uv, zips them and publishes a GitHub release. It runs automatically when a version bump
+in `Cargo.toml` is merged to `main` (whenever that `v<version>` tag does not exist yet), when a
+`v*` tag is pushed (for example `git tag v0.0.4 && git push origin v0.0.4`), or by hand from the
+Actions tab.

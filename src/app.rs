@@ -913,7 +913,9 @@ impl App {
                         img.seed = v["seed"].as_u64();
                         img.caption = v["caption"].as_str().map(str::to_string);
                         img.seconds = v["seconds"].as_f64();
-                        img.prompt = Some(self.settings.prompt.clone());
+                        if img.prompt.is_none() {
+                            img.prompt = Some(self.settings.prompt.clone());
+                        }
                         self.gallery.insert(0, img);
                         self.select(0);
                         self.log_line(format!("Saved {}", path.display()));
@@ -1804,10 +1806,14 @@ impl App {
                     ui.add(TextEdit::singleline(&mut self.hive_visual_key).password(true).hint_text("Visual moderation key"));
                 }
                 ui.separator();
-                if ui.button("Unload model (free memory)").clicked()
-                    && let Some(w) = self.worker.as_mut() {
-                        let _ = w.send(&json!({"cmd": "unload"}));
-                    }
+                let can_unload = self.job.is_none() && self.loaded_model.is_some();
+                if ui
+                    .add_enabled(can_unload, egui::Button::new("Unload model (free memory)"))
+                    .clicked()
+                    && let Some(w) = self.worker.as_mut()
+                {
+                    let _ = w.send(&json!({"cmd": "unload"}));
+                }
             });
     }
 

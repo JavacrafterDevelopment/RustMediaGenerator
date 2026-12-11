@@ -188,18 +188,20 @@ fn component_files(root: &Path, name: &str) -> Vec<String> {
         return vec![stem.to_string()];
     };
     let folder = name.rsplit_once('/').map(|(f, _)| f);
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return vec![format!("{name} (invalid)")];
+    };
+    let Some(map) = v["weight_map"].as_object().filter(|m| !m.is_empty()) else {
+        return vec![format!("{name} (invalid)")];
+    };
     let mut files = vec![name.to_string()];
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        && let Some(map) = v["weight_map"].as_object()
-    {
-        let mut shards: Vec<&str> = map.values().filter_map(|s| s.as_str()).collect();
-        shards.sort_unstable();
-        shards.dedup();
-        files.extend(shards.into_iter().map(|s| match folder {
-            Some(f) => format!("{f}/{s}"),
-            None => s.to_string(),
-        }));
-    }
+    let mut shards: Vec<&str> = map.values().filter_map(|s| s.as_str()).collect();
+    shards.sort_unstable();
+    shards.dedup();
+    files.extend(shards.into_iter().map(|s| match folder {
+        Some(f) => format!("{f}/{s}"),
+        None => s.to_string(),
+    }));
     files
 }
 
@@ -385,6 +387,26 @@ mod tests {
         std::fs::write(snap.join("transformer/m-2.safetensors"), b"xy").unwrap();
         assert_eq!(repo_state(&hub, repo, required), RepoState::Complete);
         assert!(folder_size(&folder) >= 4);
+
+        // Truncated or empty index JSON must never be treated as Complete.
+        std::fs::write(
+            snap.join("transformer/model.safetensors.index.json"),
+            b"{bad",
+        )
+        .unwrap();
+        assert!(matches!(
+            repo_state(&hub, repo, required),
+            RepoState::Incomplete(_)
+        ));
+        std::fs::write(
+            snap.join("transformer/model.safetensors.index.json"),
+            r#"{"weight_map": {}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            repo_state(&hub, repo, required),
+            RepoState::Incomplete(_)
+        ));
         let _ = std::fs::remove_dir_all(&hub);
     }
 
