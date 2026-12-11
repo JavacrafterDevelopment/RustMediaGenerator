@@ -300,6 +300,54 @@ def _move(value, device):
   return value
 
 
+_MISSING = object()
+
+
+def _clone_quant_state(qs, device, *, non_blocking: bool = False):
+  from bitsandbytes.functional import QuantState
+
+  state2 = None
+  if qs.state2 is not None:
+    state2 = QuantState(
+      absmax=qs.state2.absmax.to(device, non_blocking=non_blocking),
+      shape=qs.state2.shape,
+      code=qs.state2.code.to(device, non_blocking=non_blocking) if qs.state2.code is not None else None,
+      blocksize=qs.state2.blocksize,
+      quant_type=qs.state2.quant_type,
+      dtype=qs.state2.dtype,
+    )
+  return QuantState(
+    absmax=qs.absmax.to(device, non_blocking=non_blocking),
+    shape=qs.shape,
+    code=qs.code.to(device, non_blocking=non_blocking) if qs.code is not None else None,
+    blocksize=qs.blocksize,
+    quant_type=qs.quant_type,
+    dtype=qs.dtype,
+    offset=qs.offset.to(device, non_blocking=non_blocking) if qs.offset is not None else None,
+    state2=state2,
+  )
+
+
+def _copy_param_to_device(p, device, *, non_blocking: bool = False):
+  import torch
+
+  if getattr(p, "quant_state", None) is not None:
+    import bitsandbytes as bnb
+
+    qs = _clone_quant_state(p.quant_state, device, non_blocking=non_blocking)
+    return bnb.nn.Params4bit(
+      p.data.to(device, non_blocking=non_blocking),
+      requires_grad=False,
+      quant_state=qs,
+      blocksize=p.blocksize,
+      compress_statistics=p.compress_statistics,
+      quant_type=p.quant_type,
+      quant_storage=p.quant_storage,
+      bnb_quantized=p.bnb_quantized,
+    )
+  return torch.nn.Parameter(p.data.to(device, non_blocking=non_blocking), requires_grad=False)
+
+
 class Unit:
   """Part of a component that moves between RAM and the GPU as one piece.
 
@@ -309,12 +357,14 @@ class Unit:
   on the CPU), "direct" (tensors held by a container module itself).
   """
 
-  __slots__ = ("module", "kind", "mode")
+  __slots__ = ("module", "kind", "mode", "is_visual", "_cpu_snapshot")
 
-  def __init__(self, module, kind: str) -> None:
+  def __init__(self, module, kind: str, *, is_visual: bool = False) -> None:
     self.module = module
     self.kind = kind
     self.mode = "resident"
+    self.is_visual = is_visual
+    self._cpu_snapshot: list | None = None
 
   def tensors(self):
     if self.kind == "direct":
@@ -328,10 +378,62 @@ class Unit:
     ts = self.tensors()
     return bool(ts) and ts[0].device.type == device_type
 
+  def _submodules(self) -> list:
+    if self.kind == "direct":
+      return [self.module]
+    return list(self.module.modules())
+
+  def stage_in(self, device) -> None:
+    """Copy a streamed unit from its CPU shadow onto ``device`` without losing the CPU tensors."""
+    import torch
+
+    if not isinstance(device, torch.device):
+      self.move(device)
+      return
+    if self.on(device.type):
+      return
+    if self._cpu_snapshot is None:
+      snap = []
+      for sub in self._submodules():
+        params = dict(sub._parameters)
+        buffers = dict(sub._buffers)
+        if any(p is not None for p in params.values()) or any(b is not None for b in buffers.values()):
+          snap.append((sub, params, buffers, getattr(sub, "quant_state", _MISSING)))
+      self._cpu_snapshot = snap
+    nb = device.type == "cuda"
+    for sub, params, buffers, _qs in self._cpu_snapshot:
+      for name, p in params.items():
+        if p is not None:
+          gpu_p = _copy_param_to_device(p, device, non_blocking=nb)
+          sub._parameters[name] = gpu_p
+          if getattr(gpu_p, "quant_state", None) is not None and hasattr(sub, "quant_state"):
+            sub.quant_state = gpu_p.quant_state
+      for name, b in buffers.items():
+        if b is not None:
+          sub._buffers[name] = b.to(device, non_blocking=nb)
+
+  def stage_out(self) -> None:
+    """Re-bind a streamed unit back to its existing CPU shadow (zero GPU->CPU copy)."""
+    if self._cpu_snapshot is None:
+      self.move("cpu")
+      return
+    for sub, params, buffers, qs in self._cpu_snapshot:
+      for name, p in params.items():
+        sub._parameters[name] = p
+      for name, b in buffers.items():
+        sub._buffers[name] = b
+      if qs is not _MISSING:
+        sub.quant_state = qs
+
   def move(self, device) -> None:
     import torch
 
     target = torch.device(device)
+    if self._cpu_snapshot is not None:
+      self.stage_out()
+      self._cpu_snapshot = None
+      if target.type == "cpu":
+        return
     ts = self.tensors()
     if ts and all(
       t.device.type == target.type
@@ -380,8 +482,15 @@ class Component:
     """Split the component into units, and hook the modules work enters through."""
     import torch.nn as nn
 
+    for u in self.units:
+      if u._cpu_snapshot is not None:
+        u.stage_out()
+        u._cpu_snapshot = None
+
     blocks: list = []
     ios: list = list(self.extra_io)
+    visual_root = getattr(self.root, "visual", None)
+    visual_ids = {id(m) for m in visual_root.modules()} if visual_root is not None else set()
 
     def find(m) -> None:
       # Put language layers ahead of vision blocks so language generation
@@ -417,18 +526,24 @@ class Component:
     if not visit(self.root):
       rest = [self.root]
     self.units = (
-      [Unit(m, "direct") for m in direct]
-      + [Unit(m, "rest") for m in rest]
-      + [Unit(m, "block") for m in blocks]
-      + [Unit(m, "io") for m in ios]
+      [Unit(m, "direct", is_visual=id(m) in visual_ids) for m in direct]
+      + [Unit(m, "rest", is_visual=id(m) in visual_ids) for m in rest]
+      + [Unit(m, "block", is_visual=id(m) in visual_ids) for m in blocks]
+      + [Unit(m, "io", is_visual=id(m) in visual_ids) for m in ios]
     )
-    self.by_module = {id(u.module): u for u in self.units if u.kind != "direct"}
 
     def callables(m) -> list:
       # A ModuleList is never called itself: its items are.
       if isinstance(m, (nn.ModuleList, nn.ModuleDict)):
         return [x for c in m.children() for x in callables(c)]
       return [m]
+
+    self.by_module = {}
+    for u in self.units:
+      if u.kind != "direct":
+        self.by_module[id(u.module)] = u
+        for c in callables(u.module):
+          self.by_module[id(c)] = u
 
     # Pipelines call submodules directly (autoencoder.decoder, embed_tokens,
     # each decoder layer), so hook the root, the containers above every unit,
@@ -454,7 +569,7 @@ class Component:
     if unit is None:
       return None
     if unit.mode == "stream":
-      unit.move(self.manager.device)
+      unit.stage_in(self.manager.device)
     elif unit.mode == "cpu":
       return _move(args, "cpu"), _move(kwargs, "cpu")
     return None
@@ -464,7 +579,7 @@ class Component:
     if unit is None:
       return None
     if unit.mode == "stream":
-      unit.move("cpu")
+      unit.stage_out()
     elif unit.mode == "cpu":
       return _move(output, self.manager.device)
     return None
@@ -476,26 +591,32 @@ class Component:
     t = self.manager.device.type
     return sum(u.nbytes() for u in self.units if u.on(t))
 
+  def has_streamed(self) -> bool:
+    skip_visual = self.name == "text" and not self.manager.magic_refs
+    return any(u.mode == "stream" and not (skip_visual and u.is_visual) for u in self.units)
+
   def to_cpu(self) -> None:
     for u in self.units:
       u.move("cpu")
       u.mode = "resident"
 
-  def place(self, budget: int) -> str:
+  def place(self, budget: int, *, skip_visual: bool = False) -> str:
     """Put as much of this component on the GPU as `budget` bytes allow."""
     left = budget
     for u in self.units:
-      if u.kind in ("rest", "direct"):
+      if skip_visual and u.is_visual:
+        u.mode = "stream"
+      elif u.kind in ("rest", "direct"):
         u.mode = "resident"
         left -= u.nbytes()
-    blocks = [u for u in self.units if u.kind == "block"]
-    # When not every block fits, keep room for the largest streamed block.
+    blocks = [u for u in self.units if u.kind == "block" and not (skip_visual and u.is_visual)]
+    # When not every active block fits, keep room for the largest streamed block.
     if blocks and sum(u.nbytes() for u in blocks) > left:
       left -= max(u.nbytes() for u in blocks)
     streamed = cpu = 0
     for kind in ("block", "io"):
       for u in self.units:
-        if u.kind != kind:
+        if u.kind != kind or (skip_visual and u.is_visual):
           continue
         size = u.nbytes()
         if size <= left:
@@ -547,6 +668,7 @@ class MemoryManager:
     self.size = (1024, 1024)
     self.ref_tokens = 0
     self.magic_refs = False
+    self.magic_active = False
 
   def add(self, name: str, root, *, blocks: bool = True) -> Component:
     comp = Component(self, name, root, blocks=blocks)
@@ -557,29 +679,52 @@ class MemoryManager:
   def get(self, name: str) -> Component:
     return next(c for c in self.components if c.name == name)
 
-  def hint(self, width: int | None, height: int | None, ref_tokens: int = 0, magic_refs: bool = False) -> None:
+  def hint(
+    self,
+    width: int | None,
+    height: int | None,
+    ref_tokens: int = 0,
+    magic_refs: bool = False,
+    magic_active: bool = False,
+  ) -> None:
     new_size = (width or 1024, height or 1024)
-    if new_size != self.size or ref_tokens != self.ref_tokens or magic_refs != self.magic_refs:
+    if (
+      new_size != self.size
+      or ref_tokens != self.ref_tokens
+      or magic_refs != self.magic_refs
+      or magic_active != self.magic_active
+    ):
       self.size = new_size
       self.ref_tokens = ref_tokens
       self.magic_refs = magic_refs
+      self.magic_active = magic_active
       self.active = None
 
   def reserve(self, name: str) -> int:
-    """Room to leave for activations while a component runs."""
+    """Room to leave for activations and CUDA allocator headroom while a component runs."""
     w, h = self.size
     if name == "transformer":
       tokens = w * h // 256 + 2048 + self.ref_tokens
-      return GIB + tokens * 128 * 1024
+      return int(1.5 * GIB) + tokens * 144 * 1024
     if name == "vae":
       return GIB // 2 + max(w * h, self.ref_tokens * 1024) * 1280
-    return int(1.5 * GIB) + (GIB if self.magic_refs else 0)
+    base = int(1.75 * GIB) if self.magic_active else int(1.5 * GIB)
+    return base + (GIB if self.magic_refs else 0)
 
   def free(self) -> int:
     import torch
 
     torch.cuda.empty_cache()
     return torch.cuda.mem_get_info(self.device)[0]
+
+  def trim_cache(self, comp: Component | None = None) -> None:
+    """Release cached CUDA allocator blocks so Windows WDDM never spills into system RAM."""
+    import torch
+
+    if getattr(self.device, "type", None) != "cuda":
+      return
+    if comp is None or comp.has_streamed():
+      torch.cuda.empty_cache()
 
   def ensure(self, comp: Component) -> None:
     if self.active is comp and not comp.dirty:
@@ -591,7 +736,8 @@ class MemoryManager:
       comp.partition()
     self.tick += 1
     comp.last_used = self.tick
-    need = comp.total_bytes()
+    skip_visual = comp.name == "text" and not self.magic_refs
+    need = sum(u.nbytes() for u in comp.units if not (skip_visual and u.is_visual))
     reserve = self.reserve(comp.name)
     avail = self.free() + comp.gpu_bytes()
     for other in sorted(self.components, key=lambda c: c.last_used):
@@ -601,7 +747,7 @@ class MemoryManager:
         other.to_cpu()
         avail = self.free() + comp.gpu_bytes()
     budget = 0 if self.low else avail - reserve
-    note = comp.place(budget)
+    note = comp.place(budget, skip_visual=skip_visual)
     self.active = comp
     if note and note != comp.note:
       log(f"Memory: the {comp.name} part does not fit in the free GPU memory; {note}.")
@@ -616,6 +762,10 @@ class MemoryManager:
   def invalidate(self) -> None:
     self.active = None
     for c in self.components:
+      for u in c.units:
+        if u._cpu_snapshot is not None:
+          u.stage_out()
+          u._cpu_snapshot = None
       c.dirty = True
 
   def close(self) -> None:
@@ -623,6 +773,133 @@ class MemoryManager:
       c.remove_hooks()
     self.components.clear()
     self.active = None
+
+
+# --------------------------------------------------------------------------- #
+# Compact text conditioning for Ideogram 4.6 dev
+# --------------------------------------------------------------------------- #
+
+
+def _install_compact_conditioning(pipe) -> None:
+  """Encode and project only the active LLM token prefix instead of all 4,096+
+  all-zero image slots.
+
+  Upstream ``_encode_text`` runs Qwen3-VL over the full packed sequence (text +
+  reference + output image tokens) and keeps a ~1 GB float32 tensor of mostly
+  zeros in VRAM across every denoising step, then projects all zero slots again
+  on every step. Because both ``attention_mask`` and ``llm_token_mask`` are 0
+  past the last text token, slicing to the active prefix and caching the
+  projected text features across steps saves ~2 GB of VRAM and speeds up text
+  encoding with mathematically identical outputs.
+  """
+  import types
+  import torch
+  import torch.nn.functional as F
+  from ideogram4.constants import (
+    INPUT_IMAGE_LATENT_INDICATOR,
+    LLM_TOKEN_INDICATOR,
+    OUTPUT_IMAGE_INDICATOR,
+  )
+
+  orig_encode_text = getattr(pipe, "_encode_text", None)
+  if orig_encode_text is None:
+    return
+  llm_cache: dict = {}
+  pipe._rmg_llm_cache = llm_cache
+
+  def compact_encode_text(self_pipe, token_ids, text_position_ids, indicator):
+    llm_cache.clear()
+    llm_mask = indicator == LLM_TOKEN_INDICATOR
+    active_cols = llm_mask.any(dim=0).nonzero(as_tuple=False)
+    if active_cols.numel() == 0:
+      dim = self_pipe.conditional_transformer.config.llm_features_dim
+      return torch.zeros((token_ids.shape[0], 0, dim), device=token_ids.device, dtype=self_pipe.dtype)
+    active_len = int(active_cols[-1].item()) + 1
+    out = orig_encode_text(
+      token_ids[:, :active_len],
+      text_position_ids[:, :active_len],
+      indicator[:, :active_len],
+    )
+    return out.to(self_pipe.dtype)
+
+  pipe._encode_text = types.MethodType(compact_encode_text, pipe)
+
+  def compact_transformer_forward(
+    self_tr,
+    *,
+    llm_features: torch.Tensor,
+    x: torch.Tensor,
+    ref_latents: torch.Tensor,
+    t: torch.Tensor,
+    position_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    indicator: torch.Tensor,
+  ) -> torch.Tensor:
+    _batch_size, _seq_len, in_channels = x.shape
+    assert in_channels == self_tr.config.in_channels
+    param_dtype = getattr(self_tr.input_proj, "compute_dtype", None) or self_tr.input_proj.weight.dtype
+    assert ref_latents.shape[-1] == self_tr.config.ref_in_channels
+
+    x = x.to(param_dtype)
+    t = t.to(param_dtype)
+    ref_latents = ref_latents.to(param_dtype)
+
+    indicator = indicator.to(torch.long)
+    llm_bool = indicator == LLM_TOKEN_INDICATOR
+    output_image_mask = (indicator == OUTPUT_IMAGE_INDICATOR).to(x.dtype).unsqueeze(-1)
+    ref_latent_mask = (indicator == INPUT_IMAGE_LATENT_INDICATOR).to(x.dtype).unsqueeze(-1)
+
+    x = self_tr.input_proj(x * output_image_mask) * output_image_mask
+    ref_latents = self_tr.ref_latent_proj(ref_latents * ref_latent_mask) * ref_latent_mask
+
+    t_cond = self_tr.t_embedding(t)
+    if t.dim() == 1:
+      t_cond = t_cond.unsqueeze(1)
+    adaln_input = F.silu(self_tr.adaln_proj(t_cond))
+
+    h = x + ref_latents
+    active_cols = llm_bool.any(dim=0).nonzero(as_tuple=False)
+    active_len = min(int(active_cols[-1].item()) + 1, llm_features.shape[1]) if active_cols.numel() else 0
+    if active_len > 0:
+      cached = llm_cache.get("entry")
+      if (
+        cached is not None
+        and cached[0] is llm_features
+        and cached[1] == active_len
+        and cached[2] == param_dtype
+        and cached[3].device == h.device
+      ):
+        llm_proj = cached[3]
+      else:
+        llm_mask_slice = llm_bool[:, :active_len].to(param_dtype).unsqueeze(-1)
+        llm_slice = llm_features[:, :active_len].to(device=h.device, dtype=param_dtype) * llm_mask_slice
+        llm_proj = self_tr.llm_cond_proj(self_tr.llm_cond_norm(llm_slice)) * llm_mask_slice
+        llm_cache["entry"] = (llm_features, active_len, param_dtype, llm_proj)
+        if h.device.type == "cuda":
+          torch.cuda.empty_cache()
+      if torch.is_grad_enabled():
+        h = h.clone()
+      h[:, :active_len] = h[:, :active_len] + llm_proj
+
+    image_indicator_embedding = self_tr.embed_image_indicator((indicator == OUTPUT_IMAGE_INDICATOR).to(torch.long))
+    h = h + image_indicator_embedding
+
+    ref_latent_indicator_embedding = self_tr.reference_latent_indicator(
+      (indicator == INPUT_IMAGE_LATENT_INDICATOR).to(torch.long)
+    )
+    h = h + ref_latent_indicator_embedding
+
+    cos, sin = self_tr.rotary_emb(position_ids)
+    cos = cos.to(h.dtype)
+    sin = sin.to(h.dtype)
+
+    for layer in self_tr.layers:
+      h = layer(h, segment_ids=segment_ids, cos=cos, sin=sin, adaln_input=adaln_input)
+
+    out = self_tr.final_layer(h, c=adaln_input)
+    return out.to(torch.float32)
+
+  pipe.conditional_transformer.forward = types.MethodType(compact_transformer_forward, pipe.conditional_transformer)
 
 
 # --------------------------------------------------------------------------- #
@@ -691,6 +968,8 @@ class Ideogram46:
 
   def unload(self) -> None:
     was_loaded = self.pipe is not None
+    if self.pipe is not None and getattr(self.pipe, "_rmg_llm_cache", None) is not None:
+      self.pipe._rmg_llm_cache.clear()
     if self.memory is not None:
       self.memory.close()
     self.memory = None
@@ -810,6 +1089,8 @@ class Ideogram46:
       self.unload()
       raise
 
+    _install_compact_conditioning(pipe)
+
     if managed:
       self.memory = MemoryManager(dev, low=memory == "low")
       self.memory.add("text", pipe.text_encoder)
@@ -827,7 +1108,17 @@ class Ideogram46:
         images=p["images"],
       )
 
+    def on_step_done(_module, _args, _output):
+      if self.memory is not None:
+        self.memory.trim_cache(self.memory.get("transformer"))
+
+    def on_decode(_module, _args):
+      if self.progress.get("total", 0) > 0:
+        emit("status", message="Decoding image...", quiet=True)
+
     pipe.conditional_transformer.register_forward_pre_hook(on_step)
+    pipe.conditional_transformer.register_forward_hook(on_step_done)
+    pipe.autoencoder.decoder.register_forward_pre_hook(on_decode)
     self.pipe = pipe
     self.pipe_key = key
     self.root = root
@@ -949,7 +1240,7 @@ class Ideogram46:
         self.local_magic = self._attach_local_magic(pipe)
       self.local_magic.seed = seed
       if self.memory is not None:
-        self.memory.hint(req.get("width"), req.get("height"), magic_refs=has_references)
+        self.memory.hint(req.get("width"), req.get("height"), magic_refs=has_references, magic_active=True)
         self.memory.ensure(self.memory.get("text"))
       return self.local_magic, "qwen3-vl-lora (local)"
     if mode == "server":
@@ -987,6 +1278,56 @@ class Ideogram46:
     aspect = "1:1" if not width or not height else aspect_ratio_from_size(width, height)
     task = "edit" if references else f"text-to-image, {aspect}"
     status(f"Magic prompt ({label}): expanding the prompt ({task})...")
+    if magic is self.local_magic and hasattr(magic, "_generate"):
+      stage_names = ["edit caption"] if references else ["brief 1/2", "caption 2/2"]
+      stage_idx = [0]
+      generator = getattr(magic, "model", None)
+      base = getattr(getattr(generator, "base_model", None), "model", generator)
+      lm_head = getattr(base, "lm_head", None)
+      orig_gen = magic._generate
+
+      def tracked_generate(system_prompt, user_content):
+        idx = stage_idx[0]
+        stage_idx[0] += 1
+        stage = stage_names[idx] if idx < len(stage_names) else f"part {idx + 1}"
+        t0 = time.time()
+        last_emit = [0.0]
+        tokens = [0]
+        handle = None
+        if lm_head is not None:
+
+          def on_token(_m, _args, _out):
+            tokens[0] += 1
+            now = time.time()
+            if tokens[0] == 1 or now - last_emit[0] >= 0.5:
+              last_emit[0] = now
+              dt = max(now - t0, 1e-3)
+              emit(
+                "status",
+                message=f"Magic prompt ({stage}): {tokens[0]} tokens ({tokens[0] / dt:.1f} tok/s)...",
+                quiet=True,
+              )
+            if tokens[0] % 64 == 0 and self.memory is not None:
+              self.memory.trim_cache(self.memory.get("text"))
+
+          handle = lm_head.register_forward_hook(on_token)
+        try:
+          emit("status", message=f"Magic prompt ({stage}): reading prompt...", quiet=True)
+          return orig_gen(system_prompt, user_content)
+        finally:
+          if handle is not None:
+            handle.remove()
+          dt = max(time.time() - t0, 1e-3)
+          if tokens[0] > 0:
+            log(f"Magic prompt ({stage}): {tokens[0]} tokens in {dt:.1f}s ({tokens[0] / dt:.1f} tok/s)")
+          if self.memory is not None:
+            self.memory.trim_cache()
+
+      magic._generate = tracked_generate
+      try:
+        return magic.expand(req["prompt"], aspect_ratio=aspect, reference_images=references)
+      finally:
+        magic._generate = orig_gen
     caption = magic.expand(req["prompt"], aspect_ratio=aspect, reference_images=references)
     return caption
 
@@ -1092,23 +1433,27 @@ class Ideogram46:
           emit("enhanced", caption=caption)
       pipe = self.load(req["repo"], req.get("device", "auto"), req.get("memory", "auto"))
       if self.memory is not None:
-        self.memory.hint(out_w, out_h, ref_tokens)
+        self.memory.hint(out_w, out_h, ref_tokens, magic_refs=False, magic_active=False)
       self.progress = {"done": 0, "total": steps, "image": index + 1, "images": count}
       status(f"Generating image {index + 1} of {count} ({out_w}x{out_h}, seed {image_seed})...")
       started = time.time()
-      images = pipe(
-        caption,
-        reference_images=[references],
-        height=height,
-        width=width,
-        num_steps=steps,
-        mu=float(sampler.get("mu", 1.25)),
-        std=float(sampler.get("std", 2.25)),
-        alpha=float(sampler.get("alpha", 0.25)),
-        seed=image_seed,
-        raise_on_caption_issues=not req.get("warn_on_caption_issues", False),
-        snapback=bool(req.get("snapback", True)),
-      )
+      try:
+        images = pipe(
+          caption,
+          reference_images=[references],
+          height=height,
+          width=width,
+          num_steps=steps,
+          mu=float(sampler.get("mu", 1.25)),
+          std=float(sampler.get("std", 2.25)),
+          alpha=float(sampler.get("alpha", 0.25)),
+          seed=image_seed,
+          raise_on_caption_issues=not req.get("warn_on_caption_issues", False),
+          snapback=bool(req.get("snapback", True)),
+        )
+      finally:
+        if getattr(pipe, "_rmg_llm_cache", None) is not None:
+          pipe._rmg_llm_cache.clear()
       image = images[0]
       self.screen_image(image, visual_key, "Generated image")
       stamp = datetime.now().strftime("%Y%m%d-%H%M%S")

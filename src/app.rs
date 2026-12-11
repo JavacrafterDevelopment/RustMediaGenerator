@@ -882,7 +882,9 @@ impl App {
             }
             "status" => {
                 self.status = text("message");
-                self.log_line(self.status.clone());
+                if !v["quiet"].as_bool().unwrap_or(false) {
+                    self.log_line(self.status.clone());
+                }
             }
             "log" => self.log_line(text("message")),
             "loaded" => self.loaded_model = Some(format!("{} on {}", text("repo"), text("device"))),
