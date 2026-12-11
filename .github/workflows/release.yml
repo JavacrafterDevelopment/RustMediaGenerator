@@ -2,12 +2,11 @@ name: Release
 
 # Push a tag like v0.0.1 (or run this workflow by hand with a tag) to build the
 # portable macOS Apple Silicon and Windows apps and publish them as a release.
-# Pull requests (and claude/* branches) run the same build and packaging, and
+# Pull requests run the same build and packaging, and
 # upload the zips as workflow artifacts, without publishing anything.
 on:
   push:
     tags: ["v*"]
-    branches: ["claude/**"]
   pull_request:
   workflow_dispatch:
     inputs:
