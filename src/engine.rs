@@ -106,6 +106,8 @@ impl Worker {
             // Only read what `hf download` already put in the cache.
             .env("HF_HUB_OFFLINE", "1")
             .env("HF_HUB_DISABLE_TELEMETRY", "1")
+            // No Hub kernels either: transformers would download them on load.
+            .env("USE_HUB_KERNELS", "0")
             .env("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
             .env("PYTORCH_ENABLE_MPS_FALLBACK", "1")
             .env("PYTHONIOENCODING", "utf-8")
